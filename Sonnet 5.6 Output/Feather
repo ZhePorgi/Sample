@@ -2948,7 +2948,7 @@ class LooseDown {
     this.group = new THREE.Group();
 
     const geometry = buildPlumuleGeometry(rng.fork());
-    const material = createStrandMaterial({ bend: 0, flutter: 0.4, stir: 1 });
+    const material = createStrandMaterial({ bend: 0, flutter: 0.6, stir: 1.8 });
 
     // The same projection as the frame, run backwards onto a plane just in
     // front of the feather.
