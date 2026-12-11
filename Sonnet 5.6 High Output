@@ -13,24 +13,6 @@
    Everything is procedural: no images, models or font files. The only
    dependency is three.js, loaded from a CDN.
 
-   Sections
-     01  configuration and math
-     02  shared GLSL
-     03  director (the timeline)
-     04  sky
-     05  mountains
-     06  water and planar reflection
-     07  strand system
-     08  the feather
-     09  loose down
-     10  solid geometry (tree, islet, jetty)
-     11  reeds and grasses
-     12  air (mist, dust, spirit lights, birds)
-     13  lettering
-     14  film pipeline
-     15  music
-     16  assembly and loop
-  ============================================================================
 -->
 <style>
   html,
