@@ -4,16 +4,6 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Stillwater</title>
-<!--
-  STILLWATER — a living, generative landscape.
-
-  Every load composes a new lake. The day turns on its own, about four minutes from dawn to dawn:
-  rose dawn, jade morning, ember dusk, moonlit night.
-  Touch the water and it answers.
-
-  Add #number to the address to return to a composition. The number also picks the opening hour:
-  #0 dawn, #1 morning, #2 dusk, #3 night, #4 dawn again, and so on.
--->
 <style>
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: #10131c; }
   canvas { display: block; cursor: none; touch-action: none; }
