@@ -214,8 +214,8 @@
                     <button id="b4">+ beat</button>
                 </span>
                 <label>
-                    Speed and pitch <input id="rate" type="range" min="1" max="1.4" step=".01" value="1.2">
-                    <span id="ratev">1.20 &times;</span>
+                    Speed and pitch <input id="rate" type="range" min="1" max="1.4" step=".01" value="1.06">
+                    <span id="ratev">1.06 &times;</span>
                 </label>
                 <label>
                     Reverb <input id="wet" type="range" min="0" max="1" step=".01" value=".4">
@@ -3242,6 +3242,53 @@ o=vec4(col*uFade,1);}`);
                     j: .4
                 })
             }
+            /* the Earth as something you could actually throw: solid, round, lit from the upper right */
+            function ball(x, y, r, o) {
+                earth(x, y, r, {
+                    ...o,
+                    sun: -.8,
+                    sk: .42,
+                    ctl: 0,
+                    lights: 0,
+                    halo: .16
+                });
+                const rim = circ(x, y, r, 64);
+                clip(rim, () => {
+                    const q = g.createRadialGradient(x + r * .34, y - r * .38, r * .12, x + r * .1, y - r * .12, r * 1.12);
+                    q.addColorStop(0, 'rgba(255,250,236,.3)');
+                    q.addColorStop(.3, 'rgba(255,250,236,.04)');
+                    q.addColorStop(.58, 'rgba(4,4,12,.12)');
+                    q.addColorStop(.85, 'rgba(4,4,12,.62)');
+                    q.addColorStop(1, 'rgba(3,3,9,.92)');
+                    g.fillStyle = q;
+                    g.fillRect(x - r * 1.1, y - r * 1.1, r * 2.2, r * 2.2);
+                    /* light bounced back up into the shaded side */
+                    ln(circ(x, y, r * .93, 24, r * .93, 1.75, 3.0), r * .02, '#7f8cd8', {
+                        sm: false,
+                        a: .45,
+                        t: [.5, .5]
+                    });
+                    /* the shine */
+                    S(circ(x + r * .4, y - r * .46, r * .15, 20, r * .085).map( ([a,b]) => {
+                        const c = cos(.75)
+                          , s = sin(.75)
+                          , u = a - x - r * .4
+                          , v = b - y + r * .46;
+                        return [x + r * .4 + u * c - v * s, y - r * .46 + u * s + v * c]
+                    }
+                    ), '#fffaf0', {
+                        b: .4,
+                        occ: true
+                    });
+                    glow(x + r * .4, y - r * .46, r * .42, '#fffaf0', .4)
+                }
+                );
+                ln([...rim, rim[0]], 3, '#e9e4d8', {
+                    sm: false,
+                    a: .75,
+                    t: [.02, .02]
+                })
+            }
             /* plain light: a hot core and its falloff, nothing drawn in it */
             function light(x, y, r, k=1) {
                 if (k < .01 || r < 1)
@@ -4612,14 +4659,11 @@ o=vec4(col*uFade,1);}`);
                                     a: .6 * air,
                                     t: [.1, .8]
                                 });
-                        g.save();
-                        g.translate(800, y + (b > 2.55 ? dip * .6 : 0) - 40);
-                        g.rotate(TAU * 2 * eio(t) + .06 * sin(b * 2));
-                        piece('queen', 0, 190, 380, {
-                            mark: false,
-                            lc: '#f1eadb'
+                        ball(800, y + (b > 2.55 ? dip * .6 : 0), 162, {
+                            lon: -70 + 560 * eio(t) + b * 14,
+                            lat: 16,
+                            roll: -.35 + .5 * eio(t)
                         });
-                        g.restore();
                         hand(806, 1010 + dip, 2.25, .02, mixP('cradle', 'open', cl(air * 2.2)), {
                             wr: 36,
                             light: '#ece5d6'
@@ -5623,6 +5667,7 @@ o=vec4(col*uFade,1);}`);
                 }
             }
             ;
+            const DROP0 = 12;
             async function load(f) {
                 if (!f)
                     return;
@@ -5635,13 +5680,13 @@ o=vec4(col*uFade,1);}`);
                     song = {
                         buf,
                         bpm,
-                        drop: min(buf.duration, PRE * 60 / bpm),
+                        drop: min(buf.duration, DROP0),
                         pk: peaks(buf)
                     };
                     mode = 'song';
                     $('own').classList.add('on');
                     setDrop(song.drop);
-                    msg.textContent = 'Type the song’s tempo, then drag the strip until the drop sits on the centre line.';
+                    msg.textContent = 'Your saved timing is loaded: drop at 12.00 s, 1.06×. Press Play, or drag the strip to move the drop.';
                     $('play').textContent = 'Play'
                 } catch (e) {
                     console.error(e);
