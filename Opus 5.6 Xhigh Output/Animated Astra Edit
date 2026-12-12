@@ -1320,12 +1320,13 @@ o=vec4(col*uFade,1);}`);
                 }
                 );
                 {
+                    const thumbSide = p.thumbSide ?? 1;
                     let a = p.t[0]
-                      , cx = 21
+                      , cx = thumbSide * 21
                       , cy = -12;
                     const q = [[cx, cy]];
                     for (const l of [80 * (p.tl || 1), 62 * (p.tl || 1)]) {
-                        cx += sin(a) * l;
+                        cx += thumbSide * sin(a) * l;
                         cy -= cos(a) * l;
                         q.push([cx, cy]);
                         a += p.t[1]
@@ -4947,8 +4948,10 @@ o=vec4(col*uFade,1);}`);
                 {
                     const q = arm(-1, [-101, -768], [-228, -792 + 5 * sin(b * 1.7)], {
                         hl: HL,
-                        pose: 'point',
-                        wrist: .0,
+                        // Back of the right hand. Keep the thumb beside the extended index.
+                        pose: { ...HP.point, thumbSide: -1 },
+                        mir: false,
+                        wrist: .19,
                         hs: .54
                     });
                     tip = q.tips[0]
