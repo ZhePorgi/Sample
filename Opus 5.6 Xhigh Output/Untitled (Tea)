@@ -1,0 +1,2739 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Untitled (Tea)</title>
+<meta name="claude:search" content="A self-running generative artwork: one still picture of a small patterned kitchen, drawn in soft pastel by thousands of strokes that keep correcting themselves. A fringed lamp, a laid table, a bentwood chair, and a few things that are quietly not right. Nothing to click. Animated still life, pastel interior, three.js, WebGL.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+  /* Before the first stroke the page is just paper. If WebGL2 is missing, it stays paper. */
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #a99c8d; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+</style>
+</head>
+<body>
+<canvas id="sheet" role="img" aria-label="A pastel drawing of a small patterned kitchen at night: a laid table under a fringed lamp, a window, and an empty chair whose shadow is not empty. The strokes keep being restated, so the picture is still but never quite holds still."></canvas>
+<script src="https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js"></script>
+<script>
+/*
+  --------------
+  There is a real three.js room in here but it is never shown. It only sits for the drawing.
+  Twelve times a second it is rendered to a pair of small buffers that say, for every point
+  of the sheet:
+
+      WANT   what colour belongs here, and how much the hand cares about this part
+      GEO    which way the hand should move here, how broadly, and how far away it is
+
+  Some hundreds of strokes then land on the sheet. Every stroke picks a spot, compares the
+  colour wanted with the colour already there, and reaches into a box of twenty-eight pastel
+  sticks for the one that would best correct the difference. None of them is ever exactly
+  right, so the next stroke corrects the last, and colour gets mixed the way Vuillard and
+  Bonnard mixed it: by leaving a lot of wrong colours side by side.
+
+      WANT - HAVE  ->  choose a stick  ->  stroke  ->  paper tooth  ->  HAVE
+
+  It is not a filter over a render. It is a feedback loop between a drawing and a room.
+
+  Layers of the sheet (premultiplied colour, alpha is how much pigment is there):
+      ground   everything blocked in and hatched. Lives as long as the page does.
+      line     contour lines, each restated with a new wobble every second or so
+      loose    the few things that do move, leaving a little of themselves in the ground
+
+  Parts, in order:  tools / glsl / paper / strokes / hand / moulds / light / ornament /
+                    furniture / room / wallpaper / still / loop
+*/
+(() => {
+'use strict';
+
+/* ------------------------------------------------------------------------------------
+   TOOLS
+   ------------------------------------------------------------------------------------ */
+
+const TAU = Math.PI * 2;
+const DEG = Math.PI / 180;
+
+const clamp = (x, a = 0, b = 1) => (x < a ? a : x > b ? b : x);
+const lerp = (a, b, t) => a + (b - a) * t;
+const ramp = (a, b, x) => { const t = clamp((x - a) / (b - a)); return t * t * (3 - 2 * t); };
+const bump = (a, b, c, d, x) => ramp(a, b, x) * (1 - ramp(c, d, x));
+const fract = x => x - Math.floor(x);
+const v3 = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
+
+// Small seeded generator: the room is the same room every night, the drawing never is.
+function Dice(seed) {
+  let a = (seed * 2654435761) >>> 0;
+  const roll = () => {
+    a = (a + 0x6D2B79F5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  roll.in = (lo, hi) => lo + (hi - lo) * roll();
+  roll.mid = (c, spread) => c + (roll() + roll() - 1) * spread;
+  roll.gauss = () => Math.sqrt(-2 * Math.log(roll() + 1e-9)) * Math.cos(TAU * roll());
+  roll.pick = list => list[Math.floor(roll() * list.length) % list.length];
+  roll.sign = () => (roll() < 0.5 ? -1 : 1);
+  return roll;
+}
+
+// 1D and 2D value noise for the things that get worked out on the CPU.
+const hash1 = n => fract(Math.sin(n * 127.1 + 11.7) * 43758.5453);
+function wander(x, seed = 0) {
+  const i = Math.floor(x), f = x - i, u = f * f * (3 - 2 * f);
+  return lerp(hash1(i + seed * 57.3), hash1(i + 1 + seed * 57.3), u) * 2 - 1;
+}
+function wander2(x, y, seed = 0) {
+  const j = Math.floor(y), f = y - j, u = f * f * (3 - 2 * f);
+  return lerp(wander(x, seed + j * 3.17), wander(x, seed + (j + 1) * 3.17), u);
+}
+
+// Catmull-Rom through a list of points, resampled to n+1 points.
+function thread(points, n) {
+  const out = [], last = points.length - 1;
+  for (let i = 0; i <= n; i++) {
+    const t = (i / n) * last, k = Math.min(Math.floor(t), last - 1), f = t - k;
+    const a = points[Math.max(k - 1, 0)], b = points[k], c = points[k + 1], d = points[Math.min(k + 2, last)];
+    const q = (p0, p1, p2, p3) => 0.5 * ((2 * p1) + (p2 - p0) * f +
+      (2 * p0 - 5 * p1 + 4 * p2 - p3) * f * f + (3 * p1 - p0 - 3 * p2 + p3) * f * f * f);
+    out.push(v3(q(a.x, b.x, c.x, d.x), q(a.y, b.y, c.y, d.y), q(a.z, b.z, c.z, d.z)));
+  }
+  return out;
+}
+
+const straight = (a, b, n = 6) =>
+  Array.from({ length: n + 1 }, (_, i) => a.clone().lerp(b, i / n));
+
+
+
+/* ------------------------------------------------------------------------------------
+   RENDERER AND FULL-SHEET PASSES
+   ------------------------------------------------------------------------------------ */
+
+const canvas = document.getElementById('sheet');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+let renderer;
+try {
+  renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+} catch (e) { return; }                          // no WebGL: the page stays a blank sheet
+const gl = renderer.getContext();
+if (!renderer.capabilities.isWebGL2 || !gl.getExtension('EXT_color_buffer_float')) return;
+
+renderer.autoClear = false;
+renderer.setPixelRatio(1);
+renderer.setClearColor(0x000000, 0);
+
+const HALF = THREE.HalfFloatType, FULL = THREE.FloatType;
+
+function target(w, h, opt = {}) {
+  return new THREE.WebGLRenderTarget(Math.max(1, w | 0), Math.max(1, h | 0), Object.assign({
+    type: HALF, format: THREE.RGBAFormat,
+    minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter,
+    wrapS: THREE.ClampToEdgeWrapping, wrapT: THREE.ClampToEdgeWrapping,
+    depthBuffer: false, stencilBuffer: false, generateMipmaps: false
+  }, opt));
+}
+
+const PRECISION = `precision highp float; precision highp int; precision highp sampler2D;\n`;
+
+function matter({ vs, fs, uniforms = {}, blend = null, depth = false, defines = {} }) {
+  const m = new THREE.RawShaderMaterial({
+    glslVersion: THREE.GLSL3,
+    vertexShader: PRECISION + GLSL_TOOLS + vs,
+    fragmentShader: PRECISION + GLSL_TOOLS + fs,
+    uniforms: Object.assign({}, U, uniforms), defines,
+    side: THREE.DoubleSide, depthTest: depth, depthWrite: depth,
+    blending: THREE.NoBlending
+  });
+  if (blend) {
+    m.blending = THREE.CustomBlending;
+    m.blendEquation = THREE.AddEquation;
+    const B = {
+      // opaque dust over whatever is there:  dst = src + dst * (1 - src.a)
+      lay:  [THREE.OneFactor, THREE.OneMinusSrcAlphaFactor, THREE.OneFactor, THREE.OneMinusSrcAlphaFactor],
+      // rubbing:  dst = dst * (1 - src)
+      lift: [THREE.ZeroFactor, THREE.OneMinusSrcColorFactor, THREE.ZeroFactor, THREE.OneMinusSrcAlphaFactor],
+      add:  [THREE.OneFactor, THREE.OneFactor, THREE.OneFactor, THREE.OneFactor]
+    }[blend];
+    [m.blendSrc, m.blendDst, m.blendSrcAlpha, m.blendDstAlpha] = B;
+  }
+  return m;
+}
+
+const flat = {
+  scene: new THREE.Scene(),
+  cam: new THREE.Camera(),
+  mesh: null
+};
+{
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.BufferAttribute(new Float32Array([-1, -1, 0, 3, -1, 0, -1, 3, 0]), 3));
+  flat.mesh = new THREE.Mesh(g);
+  flat.mesh.frustumCulled = false;
+  flat.scene.add(flat.mesh);
+}
+
+// Run a full-screen material into a target. clear=false lets blended passes add to what is there.
+function pass(material, into, clear = true) {
+  flat.mesh.material = material;
+  renderer.setRenderTarget(into);
+  if (clear) renderer.clear(true, true, false);
+  renderer.render(flat.scene, flat.cam);
+}
+
+const FLAT_VS = `
+in vec3 position;
+out vec2 uv;
+void main(){ uv = position.xy*.5+.5; gl_Position = vec4(position.xy, 0., 1.); }
+`;
+
+/* ------------------------------------------------------------------------------------
+   THE PASTEL BOX
+   Colours are kept as you see them (display space) all the way through, because that is
+   how a person chooses a stick. The first seven are the darks, used for drawing lines.
+   ------------------------------------------------------------------------------------ */
+
+const rgb = hex => new THREE.Vector3(
+  parseInt(hex.slice(1, 3), 16) / 255, parseInt(hex.slice(3, 5), 16) / 255, parseInt(hex.slice(5, 7), 16) / 255);
+
+const BOX = [
+  '#221e22', '#1d3048', '#54202f', '#46311f', '#1f3d36', '#43365c', '#6b2a1c',     // darks
+  '#5b7391', '#3a62a6', '#97bcd2', '#4f958e', '#2f6e62',                           // blues, sea greens
+  '#6d8343', '#aeb76a', '#c99336', '#ecd084', '#f4e07a',                           // greens into yellows
+  '#e3832f', '#cb4128', '#d46f80', '#efb9a8', '#b5654b',                           // oranges, reds, pinks
+  '#9c82b0', '#c8bdd2', '#8d8177', '#cdb794',                                      // mauves, greys, buff
+  '#f8f0dc', '#e4ebee'                                                             // warm and cool white
+].map(rgb);
+const DARKS = 7;
+
+// Named inks for the lines that are drawn on purpose.
+const INK = {
+  black: BOX[0], night: BOX[1], wine: BOX[2], umber: BOX[3], pine: BOX[4], plum: BOX[5], rust: BOX[6],
+  slate: BOX[7], cobalt: BOX[8], sky: BOX[9], sea: BOX[10], sap: BOX[12], ochre: BOX[14], straw: BOX[15], lemon: BOX[16],
+  orange: BOX[17], red: BOX[18], rose: BOX[19], pink: BOX[20], mauve: BOX[22], lilac: BOX[23], white: BOX[26], chalk: BOX[27]
+};
+
+const PAPER = rgb('#a99c8d');
+
+/* ------------------------------------------------------------------------------------
+   SHARED UNIFORMS AND GLSL
+   Every material gets these by reference, so changing U.x.value changes it everywhere.
+   ------------------------------------------------------------------------------------ */
+
+const U = {
+  uRes:   { value: new THREE.Vector2(1, 1) },   // sheet size in its own pixels
+  uPx:    { value: 1 },                         // how many of those make one "drawn" pixel
+  uTime:  { value: 0 },
+  uTick:  { value: 0 },                         // number of the drawn frame, twelve a second
+  uNoise: { value: null },
+  uTooth: { value: null },
+  uWant:  { value: null },
+  uGeo:   { value: null },
+  uEdge:  { value: null },
+  uHave:  { value: null }
+};
+
+const GLSL_TOOLS = `
+#define TAU 6.28318530718
+#define PI  3.14159265359
+#define sat(x) clamp(x, 0., 1.)
+const vec3 PAPER = vec3(${PAPER.toArray().map(x => x.toFixed(4)).join(',')});
+
+uniform vec2  uRes;
+uniform float uPx, uTime, uTick;
+uniform sampler2D uNoise, uTooth, uWant, uGeo, uEdge, uHave;
+
+uvec3 pcg(uvec3 v){
+  v = v*1664525u + 1013904223u;
+  v.x += v.y*v.z; v.y += v.z*v.x; v.z += v.x*v.y;
+  v ^= v >> 16u;
+  v.x += v.y*v.z; v.y += v.z*v.x; v.z += v.x*v.y;
+  return v;
+}
+// three even random numbers from three whole ones
+vec3 dice(float a, float b, float c){
+  return vec3(pcg(uvec3(uint(a), uint(b), uint(c)))) * (1./4294967295.);
+}
+float h1(float n){ return fract(sin(n*127.1 + 11.7)*43758.5453); }
+
+// A stroke has a direction but no front or back, so directions are stored with the angle
+// doubled: opposite directions become the same value and interpolate properly.
+vec2 fold(vec2 d){ return vec2(d.x*d.x - d.y*d.y, 2.*d.x*d.y); }
+vec2 unfold(vec2 e){ float a = .5*atan(e.y, e.x + 1e-6); return vec2(cos(a), sin(a)); }
+vec2 turn(vec2 d, float a){ float c = cos(a), s = sin(a); return vec2(c*d.x - s*d.y, s*d.x + c*d.y); }
+`;
+
+/* ------------------------------------------------------------------------------------
+   NOISE: baked once on the GPU into a tiling texture.
+     r, g   two unrelated clouds
+     b      slow smooth swell
+     a      fine grit
+   ------------------------------------------------------------------------------------ */
+
+const noiseMap = target(512, 512, {
+  wrapS: THREE.RepeatWrapping, wrapT: THREE.RepeatWrapping,
+  minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true
+});
+
+function bakeNoise() {
+  const m = matter({
+    vs: FLAT_VS,
+    fs: `
+    in vec2 uv; out vec4 o;
+    vec2 grad(vec2 p, float s){
+      vec3 r = dice(p.x, p.y, s);
+      return vec2(cos(r.x*TAU), sin(r.x*TAU));
+    }
+    float perlin(vec2 p, float per, float s){
+      vec2 i = floor(p), f = fract(p);
+      vec2 u = f*f*f*(f*(f*6.-15.)+10.);
+      float a = dot(grad(mod(i, per), s), f);
+      float b = dot(grad(mod(i+vec2(1,0), per), s), f-vec2(1,0));
+      float c = dot(grad(mod(i+vec2(0,1), per), s), f-vec2(0,1));
+      float d = dot(grad(mod(i+vec2(1,1), per), s), f-vec2(1,1));
+      return mix(mix(a,b,u.x), mix(c,d,u.x), u.y);
+    }
+    float cloud(vec2 p, float per, float s, int n){
+      float a = .62, r = 0.;
+      for(int i=0;i<n;i++){ r += a*perlin(p*per, per, s+float(i)*7.); per *= 2.; a *= .52; }
+      return r + .5;
+    }
+    void main(){
+      o = vec4(cloud(uv, 4., 1., 7), cloud(uv, 4., 101., 7), cloud(uv, 6., 201., 2), cloud(uv, 48., 301., 3));
+    }`
+  });
+  pass(m, noiseMap);
+  U.uNoise.value = noiseMap.texture;
+}
+
+/* ------------------------------------------------------------------------------------
+   THE SHEET
+   Laid pastel paper: a nubbly surface with faint parallel wire marks. Its height map
+   decides where every stroke catches, so the whole drawing shares one grain.
+     tooth.r  height, flattened to an even 0..1 spread so "pressure p" covers about p
+     tooth.g  fibre and blotch colour
+     tooth.b  slope toward the light, for relief
+     tooth.a  the ragged area the hand bothers to draw in; outside it is margin
+   ------------------------------------------------------------------------------------ */
+
+const sheet = {
+  w: 0, h: 0,
+  ground: null, spare: null,        // the persistent layer and its twin for smearing
+  line: null, loose: null,
+  have: null,                       // quarter-size copy of the ground, with mips: the hand squinting
+  tooth: null
+};
+
+const toothMat = matter({
+  vs: FLAT_VS,
+  uniforms: { uFine: { value: 1 } },
+  fs: `
+  in vec2 uv; out vec4 o;
+  uniform float uFine;
+  vec2 grad(vec2 p, float s){ float r = dice(p.x+9000., p.y+9000., s).x*TAU; return vec2(cos(r), sin(r)); }
+  float perlin(vec2 p, float s){
+    vec2 i = floor(p), f = fract(p), u = f*f*(3.-2.*f);
+    return mix(mix(dot(grad(i,s),f), dot(grad(i+vec2(1,0),s),f-vec2(1,0)),u.x),
+               mix(dot(grad(i+vec2(0,1),s),f-vec2(0,1)), dot(grad(i+vec2(1,1),s),f-vec2(1,1)),u.x),u.y);
+  }
+  float height(vec2 p){
+    p /= uFine;
+    vec2 w = p + 1.6*vec2(perlin(p*.07, 5.), perlin(p*.07+30., 6.));
+    float n = perlin(w*vec2(.36,.42), 1.)*.95 + perlin(w*.74, 2.)*.62 + perlin(w*.13, 3.)*.55;
+    // wire marks: close lines one way, a few wide chain lines the other
+    float wire = sin(p.y*TAU/4.6 + perlin(p*.012, 8.)*5.)*.15;
+    float chain = smoothstep(.93, 1., cos(p.x*TAU/94. + perlin(p*.006, 9.)*1.4))*.11;
+    return n + wire + chain;
+  }
+  void main(){
+    vec2 p = gl_FragCoord.xy;
+    float h = height(p);
+    float s = h - height(p + vec2(-1.1, 1.1)*uFine);
+    // long fibres and old stains in the pulp
+    vec2 q = p/uPx;
+    float fib = 0.;
+    for(float k=0.;k<3.;k++){
+      vec2 c = q/(70.+k*45.); vec2 i = floor(c); vec3 r = dice(i.x+50., i.y+50., 40.+k);
+      vec2 f = fract(c)-.5-(r.xy-.5)*.5; f = turn(f, r.z*TAU);
+      float bend = f.y - .25*f.x*f.x*(r.x*8.-4.);
+      fib += smoothstep(.011,.002,abs(bend))*smoothstep(.22,.1,abs(f.x))*(r.y>.55?1.:-1.);
+    }
+    float blot = texture(uNoise, q*.00042+.2).r*.6 + texture(uNoise, q*.0019).g*.4;
+    // margin: each side stops somewhere slightly different, and not in a straight line
+    vec2 e = min(q, uRes/uPx - q);
+    float n1 = texture(uNoise, q*.0011+.37).r-.5, n2 = texture(uNoise, q*.007+.11).g-.5;
+    float m = min(e.x - 20., (q.y < uRes.y/uPx*.5 ? e.y - 26. : e.y - 14.)) + n1*52. + n2*30.;
+    o = vec4(.5+.5*tanh(h*2.15), sat(blot + fib*.13), .5 + s*.5, smoothstep(-6., 20., m));
+  }`
+});
+
+function laySheet(w, h, dpr) {
+  const keep = sheet.ground;
+  const old = [sheet.spare, sheet.line, sheet.loose, sheet.have, sheet.tooth];
+  sheet.w = w; sheet.h = h;
+  U.uRes.value.set(w, h);
+  U.uPx.value = Math.max(h / 960, 0.62 * dpr);
+  sheet.ground = target(w, h);
+  sheet.spare = target(w, h);
+  sheet.line = target(w, h);
+  sheet.loose = target(w, h);
+  sheet.have = target(w / 4, h / 4, { minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true });
+  sheet.tooth = target(w, h, { type: THREE.UnsignedByteType });
+  toothMat.uniforms.uFine.value = Math.max(1, U.uPx.value * 0.95);
+  pass(toothMat, sheet.tooth);
+  U.uTooth.value = sheet.tooth.texture;
+  for (const t of [sheet.spare, sheet.line, sheet.loose]) { renderer.setRenderTarget(t); renderer.clear(); }
+  if (keep) { copyMat.uniforms.uFrom.value = keep.texture; pass(copyMat, sheet.ground); keep.dispose(); }
+  else { pass(primeMat, sheet.ground); }
+  old.forEach(t => t && t.dispose());
+}
+
+const copyMat = matter({
+  vs: FLAT_VS, uniforms: { uFrom: { value: null } },
+  fs: `in vec2 uv; out vec4 o; uniform sampler2D uFrom; void main(){ o = texture(uFrom, uv); }`
+});
+
+// The sheet is not new. Somebody has drawn and rubbed on it before we arrive.
+const primeMat = matter({
+  vs: FLAT_VS,
+  fs: `
+  in vec2 uv; out vec4 o;
+  void main(){
+    vec2 q = uv*vec2(uRes.x/uRes.y, 1.);
+    float a = texture(uNoise, turn(q, .5)*vec2(.22, .9)).r;
+    float b = texture(uNoise, turn(q, -.35)*vec2(.18, 1.4)+.4).g;
+    float t = texture(uTooth, uv).r;
+    float k1 = smoothstep(.45,.8,a)*.30*(.6+.6*t), k2 = smoothstep(.5,.85,b)*.22*(.6+.6*t);
+    o = vec4(vec3(.36,.31,.36)*k1, k1);
+    o = o*(1.-k2) + vec4(vec3(.80,.62,.54)*k2, k2);
+  }`
+});
+
+/* -- squinting: the hand judges colour from a small blurred copy, not from the grain ---- */
+
+const squintMat = matter({
+  vs: FLAT_VS, uniforms: { uFrom: { value: null } },
+  fs: `
+  in vec2 uv; out vec4 o; uniform sampler2D uFrom;
+  void main(){
+    vec2 p = 1./uRes;
+    o = .25*(texture(uFrom, uv+p*vec2(-1,-1)) + texture(uFrom, uv+p*vec2(1,-1))
+           + texture(uFrom, uv+p*vec2(-1, 1)) + texture(uFrom, uv+p*vec2(1, 1)));
+  }`
+});
+function squint() {
+  squintMat.uniforms.uFrom.value = sheet.ground.texture;
+  pass(squintMat, sheet.have);
+  U.uHave.value = sheet.have.texture;
+}
+
+/* -- smearing: cloths, fingers and the side of a palm ---------------------------------- */
+
+const SMEARS = 5;
+const smearMat = matter({
+  vs: FLAT_VS,
+  uniforms: {
+    uFrom: { value: null },
+    uPath: { value: Array.from({ length: SMEARS }, () => new THREE.Vector4()) },   // from.xy, to.xy
+    uHow:  { value: Array.from({ length: SMEARS }, () => new THREE.Vector4()) }    // radius, lift, drag, seed
+  },
+  fs: `
+  in vec2 uv; out vec4 o;
+  uniform sampler2D uFrom;
+  uniform vec4 uPath[${SMEARS}], uHow[${SMEARS}];
+  void main(){
+    vec2 asp = vec2(uRes.x/uRes.y, 1.), P = uv*asp, off = vec2(0.);
+    float lift = 0.;
+    float tooth = texture(uTooth, uv).r;
+    for(int i=0;i<${SMEARS};i++){
+      float R = uHow[i].x; if(R <= 0.) continue;
+      vec2 A = uPath[i].xy*asp, B = uPath[i].zw*asp, ab = B-A;
+      float L = max(length(ab), 1e-5); vec2 t = ab/L;
+      float h = clamp(dot(P-A, t), 0., L);
+      float d = length(P-A-t*h);
+      float side = dot(P-A, vec2(-t.y, t.x));
+      // folds of the cloth: streaks that stay put across its width
+      float fold = texture(uNoise, vec2(side*1.7 + uHow[i].w, uHow[i].w*.37)).a;
+      float big  = texture(uNoise, P*.55 + uHow[i].w).g;
+      float w = smoothstep(R, R*.45, d + (fold-.5)*R*.8 + (big-.5)*R*.5);
+      // the dust does not follow the finger obediently: it curls away in eddies, large and
+      // small. Scaled by distance travelled, so it looks the same at any frame rate.
+      vec2 q1 = P*1.5 + vec2(uTime*.05, uHow[i].w), q2 = P*4.2 - vec2(uHow[i].w, uTime*.09);
+      const vec2 e = vec2(.012, 0.);
+      vec2 c1 = vec2(texture(uNoise, q1+e.yx).b - texture(uNoise, q1-e.yx).b, texture(uNoise, q1-e.xy).b - texture(uNoise, q1+e.xy).b);
+      vec2 c2 = vec2(texture(uNoise, q2+e.yx).b - texture(uNoise, q2-e.yx).b, texture(uNoise, q2-e.xy).b - texture(uNoise, q2+e.xy).b);
+      vec2 eddy = c1*9. + c2*6.;
+      eddy /= max(1., length(eddy)/1.6);
+      off += (ab*uHow[i].z + eddy*length(ab)*.85)/asp*w;
+      // valleys of the paper hold on to their dust
+      lift = max(lift, w*uHow[i].y*(.35+.9*fold)*(.62+.5*tooth));
+    }
+    vec4 c = texture(uFrom, uv - off);
+    o = c*(1.-sat(lift));
+  }`
+});
+function smear() {
+  smearMat.uniforms.uFrom.value = sheet.ground.texture;
+  pass(smearMat, sheet.spare);
+  [sheet.ground, sheet.spare] = [sheet.spare, sheet.ground];
+}
+
+/* -- fading and transferring the two quick layers --------------------------------------- */
+
+const fadeMat = matter({
+  vs: FLAT_VS, blend: 'lift', uniforms: { uFade: { value: 0.2 } },
+  fs: `in vec2 uv; out vec4 o; uniform float uFade;
+  void main(){
+    // uneven rubbing, different on every drawn frame
+    float n = texture(uNoise, uv*vec2(3.,2.) + h1(uTick)*vec2(1.,3.)).r;
+    o = vec4(sat(uFade*(.55+.9*n)));
+  }`
+});
+const stainMat = matter({
+  vs: FLAT_VS, blend: 'lay', uniforms: { uFrom: { value: null }, uHow: { value: 0.03 } },
+  fs: `in vec2 uv; out vec4 o; uniform sampler2D uFrom; uniform float uHow;
+  void main(){ o = texture(uFrom, uv)*uHow; }`
+});
+function fadeLayer(layer, amount) {
+  fadeMat.uniforms.uFade.value = amount;
+  pass(fadeMat, layer, false);
+}
+function stain(layer, amount) {
+  stainMat.uniforms.uFrom.value = layer.texture;
+  stainMat.uniforms.uHow.value = amount;
+  pass(stainMat, sheet.ground, false);
+}
+
+/* -- looking at the sheet ----------------------------------------------------------------
+   Pigment over paper over light from somewhere up and to the left.
+   ---------------------------------------------------------------------------------------- */
+
+const lookMat = matter({
+  vs: FLAT_VS,
+  uniforms: {
+    uGround: { value: null }, uLine: { value: null }, uLoose: { value: null },
+    uShake: { value: new THREE.Vector2() }, uFlick: { value: 1 }
+  },
+  fs: `
+  in vec2 uv; out vec4 o;
+  uniform sampler2D uGround, uLine, uLoose;
+  uniform vec2 uShake; uniform float uFlick;
+  void main(){
+    vec2 p = uv + uShake/uRes;
+    vec4 t = texture(uTooth, p);
+    vec4 g = texture(uGround, p), l = texture(uLine, p), w = texture(uLoose, p);
+    vec3 c = PAPER + (t.g-.5)*vec3(.085,.080,.072);
+    float grain = t.b-.5;
+    c += grain*.10;
+    c = c*(1.-g.a) + g.rgb;
+    c = c*(1.-l.a) + l.rgb;
+    c = c*(1.-w.a) + w.rgb;
+    // dust stands proud of the paper and takes the light on its own little slopes
+    c *= 1. + grain*.13*sat(g.a+l.a+w.a);
+    c *= uFlick;
+    c += (dice(gl_FragCoord.x, gl_FragCoord.y, 7.).x-.5)/255.;
+    o = vec4(c, 1.);
+  }`
+});
+
+/* ------------------------------------------------------------------------------------
+   STROKES
+   One instanced ribbon, five ways of holding the stick.
+
+     BROAD    the side of the pastel, dragged. Blocks in the big colours.
+     HATCH    the corner. Follows the form, sometimes crosses itself.
+     DAB      short touches, for pattern and for light.
+     CONTOUR  goes looking for the nearest edge and runs along it with a dark.
+     RUB      a putty eraser. Only where bare paper is wanted, and never all of it.
+
+   All decisions happen in the vertex shader. A stroke that finds nothing to do throws
+   itself off the sheet, so most of the drawing budget goes where the drawing is wrong.
+   ------------------------------------------------------------------------------------ */
+
+const BROAD = 0, HATCH = 1, DAB = 2, CONTOUR = 3, RUB = 4;
+
+const MAX_STROKES = 2400, STROKE_SEG = 10;
+
+const strokeGeo = new THREE.InstancedBufferGeometry();
+{
+  const pos = [], idx = [];
+  for (let i = 0; i <= STROKE_SEG; i++) pos.push(i, -1, 0, i, 1, 0);
+  for (let i = 0; i < STROKE_SEG; i++) { const a = i * 2; idx.push(a, a + 1, a + 2, a + 1, a + 3, a + 2); }
+  strokeGeo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  strokeGeo.setIndex(idx);
+  const id = new Float32Array(MAX_STROKES).map((_, i) => i + 1);
+  strokeGeo.setAttribute('iId', new THREE.InstancedBufferAttribute(id, 1));
+}
+
+const STROKE_VS = `
+in vec3 position; in float iId;
+uniform int   uMode;
+uniform float uBatch, uLeast, uCross, uFocus, uRestate, uDare;
+uniform vec2  uLen, uWid;
+uniform vec3  uAtt;                       // where the eye is, and how widely it looks
+uniform vec3  uBox[${BOX.length}];
+out vec2 vAt; out float vPress, vSeed, vWide;
+flat out vec3 vCol;
+
+vec2 way(vec2 p){ return unfold(textureLod(uGeo, p, 0.).xy); }
+// the sheet as it looks from arm's length
+vec3 seen(vec2 p, float blur){ vec4 h = textureLod(uHave, p, blur); return h.rgb + PAPER*(1.-h.a); }
+
+vec3 reach(vec3 goal, int from, int to){
+  float best = 1e9; vec3 c = goal;
+  for(int i=from;i<to;i++){
+    vec3 d = uBox[i]-goal; float l = dot(d, vec3(.30,.55,.15));
+    float e = dot(d,d)*.55 + l*l*2.6;
+    if(e < best){ best = e; c = uBox[i]; }
+  }
+  return c;
+}
+
+void main(){
+  vAt = vec2(0.); vPress = 0.; vSeed = 0.; vWide = 1.; vCol = vec3(0.);
+  gl_Position = vec4(3., 3., 3., 1.);     // off the sheet, unless it earns its place
+
+  vec3 a = dice(iId, uBatch, 1.), b = dice(iId, uBatch, 2.), c = dice(iId, uBatch, 3.), e3 = dice(iId, uBatch, 4.);
+  vec2 px = 1./uRes;
+  vec2 p = a.xy*1.04 - .02;
+  if(a.z < uFocus){
+    float r = sqrt(-2.*log(max(b.x, 1e-4)))*uAtt.z;
+    p = uAtt.xy + r*vec2(cos(TAU*b.y)*uRes.y/uRes.x, sin(TAU*b.y));
+  }
+  if(p.x < 0. || p.y < 0. || p.x > 1. || p.y > 1.) return;
+
+  float press; vec2 d;
+  vec4 w = textureLod(uWant, p, 0.);
+  vec4 g0 = textureLod(uGeo, p, 0.);
+
+  if(uMode == ${CONTOUR}){
+    // feel for the nearest edge: climb the blurred edge map a few steps, then settle
+    for(int i=0;i<6;i++){
+      vec2 s = px*uPx*(i<3 ? 9. : 4.); float lod = i<3 ? 3.2 : 1.6;
+      vec2 gr = vec2(textureLod(uEdge, p+vec2(s.x,0), lod).r - textureLod(uEdge, p-vec2(s.x,0), lod).r,
+                     textureLod(uEdge, p+vec2(0,s.y), lod).r - textureLod(uEdge, p-vec2(0,s.y), lod).r);
+      float m = length(gr); if(m < 1e-4) break;
+      p += gr/m*s*(i<3 ? .8 : .5);
+    }
+    vec4 e = textureLod(uEdge, p, 0.);
+    if(e.r < .2) return;
+    w = textureLod(uWant, p, 0.);
+    vec3 h = seen(p, 0.);
+    vCol = reach(w.rgb*.42 + (e3-.5)*.14, 0, ${DARKS});
+    float dark = dot(h - vCol, vec3(.3,.55,.15));      // already dark enough here?
+    if(dark < .08) return;
+    press = e.r*(.35+.75*b.z)*smoothstep(.05,.35,dark);
+    d = unfold(e.gb);
+  } else if(uMode == ${RUB}){
+    vec4 h = textureLod(uHave, p, 1.2);
+    // tolerance: this is the ghost that is allowed to stay
+    float ghost = .16 + .2*smoothstep(.4,.75, textureLod(uNoise, p*vec2(1.7,1.1)+.3, 2.).r);
+    press = clamp((h.a - w.a - ghost)*1.5, 0., .85)*(.4+.6*c.z);
+    if(press < .1) return;
+    d = way(p);
+  } else {
+    if(b.z > w.a) return;                               // not a part the hand cares about
+    vec3 h = seen(p, uMode == ${BROAD} ? 2.6 : uMode == ${HATCH} ? 1. : .3);
+    vec3 miss = w.rgb - h;
+    float err = length(miss*vec3(.95,1.15,.75));
+    float bare = 1.-textureLod(uHave, p, 1.).a;
+    if(err < uLeast*(.6+.8*c.x) && bare < .45 && e3.x > uRestate) return;
+    // Overshoot: reach past the colour wanted, so that the mixture lands on it.
+    vec3 goal = w.rgb + miss*uDare + (dice(iId, uBatch, 5.)-.5)*vec3(.17,.13,.19);
+    vCol = reach(goal, 0, ${BOX.length});
+    press = clamp(.34 + err*1.5 + bare*.22, 0., .97)*(.75+.35*c.y);
+    d = way(p);
+  }
+
+  // A right hand pulls down and to the left more readily than it pushes up.
+  if(dot(d, vec2(-.5,-.85)) < 0.) d = -d;
+  if(c.x > .72) d = -d;
+
+  float lean = (b.z-.5)*(uMode == ${CONTOUR} ? .05 : .42);
+  if(uMode == ${HATCH} && c.y < uCross) lean += (c.z < .5 ? 1. : -1.)*(.55+.5*b.x);
+  if(uMode == ${DAB}) lean += (e3.y-.5)*1.1;
+  float big = g0.b;
+  float len = mix(uLen.x, uLen.y, b.y*b.y)*uPx*mix(.5, 1.3, big);
+  float wid = mix(uWid.x, uWid.y, c.z*c.z)*uPx*mix(.6, 1.25, big);
+
+  // Walk the stroke. The hand has some inertia and does not stop dead at an outline.
+  vec2 at = p, t = d; float go = 1., fade = 1.;
+  float n = position.x;
+  if(uMode != ${CONTOUR}) at -= turn(t, lean)*len*.3*px;
+  for(int i=0;i<${STROKE_SEG};i++){
+    if(float(i) >= n) break;
+    vec2 nd;
+    if(uMode == ${CONTOUR}){ vec4 e = textureLod(uEdge, at, .6); nd = e.r > .06 ? unfold(e.gb) : t; if(e.r < .12) fade *= .62; }
+    else nd = way(at);
+    if(dot(nd, t) < 0.) nd = -nd;
+    t = normalize(mix(t, nd, uMode == ${CONTOUR} ? .75 : .5) + 1e-5);
+    at += turn(t, lean)*len/${STROKE_SEG}.*px*go;
+    if(i > 2 && uMode < ${CONTOUR}){
+      float z = textureLod(uGeo, at, 0.).a;
+      vec3 dw = textureLod(uWant, at, 0.).rgb - w.rgb;
+      if(abs(log((z+.05)/(g0.a+.05))) > .14 || dot(dw,dw) > .07){ go *= .4; fade *= .6; }
+    }
+  }
+  vec2 dir = turn(t, lean), nrm = vec2(-dir.y, dir.x);
+  float u = n/${STROKE_SEG}.;
+
+  // pressure and width over the length of the mark
+  float belly = uMode == ${BROAD} ? 1. : mix(.5, 1., sin(PI*sat(u*.92+.06)));
+  float shake = (textureLod(uNoise, vec2(u*.11 + a.x*9., b.x*7.), 0.).b-.5)*(uMode==${BROAD} ? 7. : 2.6)*uPx;
+  at += nrm*(position.y*wid*.5*belly + shake)*px;
+
+  vAt = vec2(u, position.y);
+  vPress = press*fade*(uMode==${BROAD} || uMode==${RUB} ? 1. : mix(1., .6, u));
+  vSeed = c.x + a.y*3.; vWide = wid/uPx;
+  gl_Position = vec4(at*2.-1., 0., 1.);
+}`;
+
+const STROKE_FS = `
+in vec2 vAt; in float vPress, vSeed, vWide;
+flat in vec3 vCol;
+uniform int uMode; uniform float uFlow;
+out vec4 o;
+void main(){
+  vec4 T = texelFetch(uTooth, ivec2(gl_FragCoord.xy), 0);
+  float u = vAt.x, v = vAt.y, av = abs(v);
+  float grit = texture(uNoise, gl_FragCoord.xy/uPx*.011 + vSeed).a;
+
+  if(uMode == ${RUB}){
+    float s = (1.-smoothstep(.2, 1., av + (grit-.5)*.5))*smoothstep(0.,.1,u)*smoothstep(1.,.75,u);
+    o = vec4(vPress*s*uFlow*(.45+.6*T.r)*T.a);
+    return;
+  }
+  // the flat of the stick is not flat: it leaves streaks along its travel
+  float streak = texture(uNoise, vec2(u*.10 + vSeed*3.1, v*vWide*.0042 + vSeed)).a;
+  float body = smoothstep(1.05, .62, av + (grit-.5)*.55);
+  float ends = uMode == ${BROAD} ? smoothstep(0.,.06,u)*smoothstep(1.,.8,u) : smoothstep(1.02,.86,u);
+  float p = vPress*ends*(uMode == ${BROAD} ? .5+.95*streak : .9+.4*(streak-.5));
+  // pigment lands on whatever stands higher than the pressure can reach past
+  float edge = 1. - sat(p*1.08);
+  float a = smoothstep(edge-.10, edge+.16, T.r*(.9+.2*grit))*body;
+  a *= uFlow*(.6+.4*sat(p*1.4))*T.a;
+  // a stick is pressed dust, never one flat colour
+  vec3 col = vCol*(.94 + .12*streak) + (grit-.5)*.05;
+  o = vec4(col*a, a);
+}`;
+
+// Where attention currently rests on the sheet (uv) and its spread.
+const eye = v3(0.5, 0.5, 0.2);
+
+function strokeMatter(blend) {
+  return matter({
+    vs: STROKE_VS, fs: STROKE_FS, blend,
+    uniforms: {
+      uMode: { value: 0 }, uBatch: { value: 0 }, uLeast: { value: 0.06 }, uCross: { value: 0.2 },
+      uRestate: { value: 0 }, uDare: { value: 0.7 }, uFocus: { value: 0.5 }, uFlow: { value: 1 },
+      uLen: { value: new THREE.Vector2(60, 200) }, uWid: { value: new THREE.Vector2(2, 5) },
+      uAtt: { value: eye }, uBox: { value: BOX }
+    }
+  });
+}
+
+const layStroke = strokeMatter('lay'), rubStroke = strokeMatter('lift');
+const strokes = new THREE.Mesh(strokeGeo, layStroke);
+strokes.frustumCulled = false;
+const strokeScene = new THREE.Scene();
+strokeScene.add(strokes);
+
+let batch = 1;
+const owed = {};             // fractions of strokes carried over between frames, per kind
+
+const GRIPS = {
+  broad:   { mode: BROAD,   len: [60, 210],  wid: [13, 38],   least: 0.075, focus: 0.35, flow: 0.8,  dare: 0.35 },
+  hatch:   { mode: HATCH,   len: [24, 92],   wid: [3, 8.5],   least: 0.07,  focus: 0.55, flow: 0.92, dare: 0.75, cross: 0.22, restate: 0.012 },
+  dab:     { mode: DAB,     len: [8, 26],    wid: [3.4, 8],   least: 0.085, focus: 0.5,  flow: 0.97, dare: 0.85, restate: 0.008 },
+  contour: { mode: CONTOUR, len: [40, 170],  wid: [1.5, 3.8], focus: 0.45,  flow: 0.85 },
+  rub:     { mode: RUB,     len: [50, 170],  wid: [16, 44],   focus: 0.2,   flow: 0.8 }
+};
+
+function draw(kind, perSecond, dt) {
+  owed[kind] = (owed[kind] || 0) + perSecond * dt;
+  let n = Math.floor(owed[kind]);
+  if (n < 1) return;
+  owed[kind] -= n;
+  n = Math.min(n, MAX_STROKES);
+  const opt = GRIPS[kind], m = opt.mode === RUB ? rubStroke : layStroke, u = m.uniforms;
+  u.uMode.value = opt.mode;
+  u.uBatch.value = batch = (batch + 1) % 16000000;
+  u.uLeast.value = opt.least ?? 0.06;
+  u.uCross.value = opt.cross ?? 0.2;
+  u.uRestate.value = opt.restate ?? 0;
+  u.uDare.value = opt.dare ?? 0.7;
+  u.uFocus.value = opt.focus ?? 0.5;
+  u.uFlow.value = opt.flow ?? 0.9;
+  u.uLen.value.set(opt.len[0], opt.len[1]);
+  u.uWid.value.set(opt.wid[0], opt.wid[1]);
+  strokes.material = m;
+  strokeGeo.instanceCount = n;
+  renderer.setRenderTarget(sheet.ground);
+  renderer.render(strokeScene, flat.cam);
+}
+
+/* ------------------------------------------------------------------------------------
+   EDGES: where one thing stops and another starts, and which way the boundary runs.
+   ------------------------------------------------------------------------------------ */
+
+const edgeMat = matter({
+  vs: FLAT_VS,
+  fs: `
+  in vec2 uv; out vec4 o;
+  void main(){
+    vec2 s = 1./vec2(textureSize(uGeo, 0));
+    float gx = 0., gy = 0.; vec3 cx = vec3(0.), cy = vec3(0.);
+    for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
+      vec2 q = uv + s*vec2(i, j);
+      float z = log(textureLod(uGeo, q, 0.).a + .05);
+      vec3 w = textureLod(uWant, q, 0.).rgb;
+      float kx = float(i)*(j==0?2.:1.), ky = float(j)*(i==0?2.:1.);
+      gx += z*kx; gy += z*ky; cx += w*kx; cy += w*ky;
+    }
+    const vec3 L = vec3(.4,.5,.3);
+    float wx = dot(cx,L), wy = dot(cy,L);
+    float dz = length(vec2(gx,gy)), dw = length(vec2(length(cx),length(cy)));
+    float e = max(smoothstep(.12, .6, dz), smoothstep(.8, 2.4, dw)*.5);
+    vec2 g = vec2(gx,gy)*2. + vec2(wx,wy)*.5;
+    float m = length(g);
+    vec2 t = m > 1e-4 ? vec2(-g.y, g.x)/m : vec2(1,0);
+    // outlines come and go: a line that is equally sure of itself everywhere is dead
+    float lost = textureLod(uNoise, uv*vec2(2.1,1.7)+floor(uTick/30.)*.013, 1.).g;
+    e *= mix(.2, 1., smoothstep(.36,.56,lost));
+    o = vec4(e, fold(t)*max(e,.02), 1.);
+  }`
+});
+
+/* ------------------------------------------------------------------------------------
+   THE HAND
+   Deliberate gestures, as opposed to the thousands of small corrections above: the first
+   searching lines of the composition, and now and then a finger softening a passage.
+   A gesture is a path across the sheet and a stretch of time in which it is drawn.
+   ------------------------------------------------------------------------------------ */
+
+const HAND_VERTS = 8192;
+const handGeo = new THREE.BufferGeometry();
+const handPos = new Float32Array(HAND_VERTS * 3), handAt = new Float32Array(HAND_VERTS * 4), handInk = new Float32Array(HAND_VERTS * 3);
+handGeo.setAttribute('position', new THREE.BufferAttribute(handPos, 3).setUsage(THREE.DynamicDrawUsage));
+handGeo.setAttribute('aAt', new THREE.BufferAttribute(handAt, 4).setUsage(THREE.DynamicDrawUsage));
+handGeo.setAttribute('aInk', new THREE.BufferAttribute(handInk, 3).setUsage(THREE.DynamicDrawUsage));
+{
+  const idx = [];
+  for (let i = 0; i + 3 < HAND_VERTS; i += 4) idx.push(i, i + 1, i + 2, i + 1, i + 3, i + 2);
+  handGeo.setIndex(idx);
+}
+const handMesh = new THREE.Mesh(handGeo, matter({
+  blend: 'lay',
+  vs: `
+  in vec3 position, aInk; in vec4 aAt;
+  out vec4 vAt; out vec3 vInk;
+  void main(){ vAt = aAt; vInk = aInk; gl_Position = vec4(position.xy*2.-1., 0., 1.); }`,
+  fs: `
+  in vec4 vAt; in vec3 vInk; out vec4 o;                 // vAt: side, pressure, seed, width
+  void main(){
+    float T = texelFetch(uTooth, ivec2(gl_FragCoord.xy), 0).r;
+    float grit = texture(uNoise, gl_FragCoord.xy/uPx*.013 + vAt.z).a;
+    float streak = texture(uNoise, vec2(vAt.z*3.7, vAt.x*vAt.w*.005 + vAt.z)).a;
+    float body = smoothstep(1.05, .5, abs(vAt.x) + (grit-.5)*.5);
+    float edge = 1.-sat(vAt.y*(.7+.6*streak));
+    float a = smoothstep(edge-.12, edge+.18, T)*body*sat(.35+vAt.y);
+    o = vec4(vInk*a, a);
+  }`
+}));
+handMesh.frustumCulled = false;
+const handScene = new THREE.Scene();
+handScene.add(handMesh);
+
+const gestures = [];
+
+/* path: [[x, y], ...] in sheet units (0..1 each way, y up).
+   wait/take in seconds, w in drawn pixels, p pressure 0..1 */
+function gesture(path, { wait = 0, take = 0.6, w = 2.4, p = 0.4, ink = INK.umber, shake = 1, taper = 0.5 } = {}) {
+  const pts = path.length > 2
+    ? thread(path.map(q => v3(q[0], q[1], 0)), Math.max(24, path.length * 6))
+    : straight(v3(path[0][0], path[0][1]), v3(path[1][0], path[1][1]), 30);
+  gestures.push({ pts, wait, take, w, p, ink, shake, taper, t: 0, done: 0, seed: Math.random() * 50 });
+}
+
+function moveHand(dt) {
+  if (!gestures.length) return;
+  let q = 0;                                           // quads written this frame
+  const ax = sheet.h / sheet.w, unit = U.uPx.value / sheet.h;
+  for (const g of gestures) {
+    if (g.wait > 0) { g.wait -= dt; continue; }
+    g.t += dt;
+    const n = g.pts.length - 1;
+    // the stick starts slowly, hurries, and slows again
+    const end = Math.min(n, ramp(-0.15, 1.1, g.t / g.take) * 1.06 * n);
+    let from = g.done;
+    const at = s => {
+      const i = Math.min(Math.floor(s), n - 1), f = s - i, a = g.pts[i], b = g.pts[i + 1], j = g.shake * unit * 2.2;
+      return [lerp(a.x, b.x, f) + wander(s * 0.35, g.seed) * j * ax, lerp(a.y, b.y, f) + wander(s * 0.31, g.seed + 9) * j];
+    };
+    const press = s => g.p * (0.75 + 0.35 * wander(s * 0.22, g.seed + 3)) * lerp(1, Math.sin(Math.PI * clamp(s / n * 0.94 + 0.03)), g.taper);
+    while (from < end - 1e-4 && q < HAND_VERTS / 4 - 1) {
+      const step = Math.min(0.5, end - from), A = at(from), B = at(from + step);
+      let dx = (B[0] - A[0]) / ax, dy = B[1] - A[1];
+      const L = Math.hypot(dx, dy) || 1e-6; dx /= L; dy /= L;
+      const half = g.w * 0.5 * unit, nx = -dy * half * ax, ny = dx * half, ex = dx * unit * 0.8 * ax, ey = dy * unit * 0.8;
+      const put = (k, x, y, side, pr) => {
+        const i = q * 4 + k;
+        handPos.set([x, y, 0], i * 3);
+        handAt.set([side, pr, g.seed, g.w], i * 4);
+        handInk.set([g.ink.x, g.ink.y, g.ink.z], i * 3);
+      };
+      const pa = press(from), pb = press(from + step);
+      put(0, A[0] + nx, A[1] + ny, 1, pa); put(1, A[0] - nx, A[1] - ny, -1, pa);
+      put(2, B[0] + nx + ex, B[1] + ny + ey, 1, pb); put(3, B[0] - nx + ex, B[1] - ny + ey, -1, pb);
+      q++; from += step;
+    }
+    g.done = from;
+    g.over = g.t > g.take * 1.2;
+  }
+  for (let i = gestures.length - 1; i >= 0; i--) if (gestures[i].over) gestures.splice(i, 1);
+  if (!q) return;
+  for (const k of ['position', 'aAt', 'aInk']) handGeo.attributes[k].needsUpdate = true;
+  handGeo.setDrawRange(0, q * 6);
+  renderer.setRenderTarget(sheet.ground);
+  renderer.render(handScene, flat.cam);
+}
+
+/* -- fingers -----------------------------------------------------------------------------
+   While one is moving, the ground layer is re-read through smearMat so that pigment is
+   dragged as well as lifted.
+   ---------------------------------------------------------------------------------------- */
+
+const rubbers = [];
+function rubber(path, { wait = 0, take = 1, r = 0.1, lift = 0.5, drag = 0.9 } = {}) {
+  const pts = thread(path.map(q => v3(q[0], q[1], 0)), Math.max(30, path.length * 14));
+  rubbers.push({ pts, wait, take, r, lift, drag, t: 0, last: null, seed: Math.random() * 10 });
+}
+
+function moveRubbers(dt) {
+  const P = smearMat.uniforms.uPath.value, H = smearMat.uniforms.uHow.value;
+  let n = 0;
+  for (let i = 0; i < SMEARS; i++) H[i].x = 0;
+  for (let i = rubbers.length - 1; i >= 0; i--) {
+    const r = rubbers[i];
+    if (r.wait > 0) { r.wait -= dt; continue; }
+    r.t += dt;
+    const m = r.pts.length - 1, s = clamp(r.t / r.take) * m, k = Math.min(Math.floor(s), m - 1);
+    const now = r.pts[k].clone().lerp(r.pts[k + 1], s - k);
+    if (!r.last) r.last = now.clone();
+    if (n < SMEARS) {
+      const grip = Math.min(1, r.t * 6) * Math.min(1, (r.take - r.t) * 6 + 0.1);
+      P[n].set(r.last.x, r.last.y, now.x, now.y);
+      // lift is per frame, so it must not depend on the frame rate
+      H[n].set(r.r * (0.8 + 0.2 * grip), 1 - Math.pow(1 - r.lift * grip, dt * 60), r.drag, r.seed);
+      n++;
+    }
+    r.last.copy(now);
+    if (r.t >= r.take) rubbers.splice(i, 1);
+  }
+  if (n) smear();
+}
+
+// A finger worrying at one small passage: out and back, quickly, never along the same line.
+function finger(x, y, angle, len, r = 0.016) {
+  const dx = Math.cos(angle) * len * sheet.h / sheet.w, dy = Math.sin(angle) * len;
+  const ax = sheet.h / sheet.w, path = [];
+  for (let i = 0; i <= 6; i++) {
+    const u = i % 2 ? 0.8 + Math.random() * 0.4 : Math.random() * 0.3, j = r * 1.8;
+    path.push([x + dx * u + (Math.random() - 0.5) * j * ax, y + dy * u - r * 0.3 * i + (Math.random() - 0.5) * j]);
+  }
+  rubber(path, { take: 0.85, r: r * 1.35, lift: 0.008, drag: 0.8 });
+}
+
+/* ------------------------------------------------------------------------------------
+   MOULDS AND WIRE
+   Two ways to build the things that sit for the drawing.
+
+     Mould  solid surfaces. Each vertex also carries the direction a hand would shade it in
+            (round a cup, down a fold of cloth) and a nudge lighter or darker.
+     Wire   lines in space: contours and ornament a draughtsman knows are there, drawn in
+            whichever stick was nearest, and restated with a slightly different wobble.
+   ------------------------------------------------------------------------------------ */
+
+const L_SOLID = 0;        // seen, and throws a shadow
+const L_AIRY  = 1;        // seen, throws none
+const L_WIRE  = 2;        // drawn as line
+const L_LOOSE = 3;        // drawn into the loose layer
+const L_GHOST = 4;        // throws a shadow, is not seen
+
+const ringXZ = (r, y, n = 24, cx = 0, cz = 0) => Array.from({ length: n }, (_, k) => {
+  const a = k / n * TAU; return v3(cx + Math.cos(a) * r, y, cz + Math.sin(a) * r);
+});
+const loopXZ = (r, y, n = 32, cx = 0, cz = 0, a0 = 0, a1 = TAU) => Array.from({ length: n + 1 }, (_, k) => {
+  const a = lerp(a0, a1, k / n); return v3(cx + Math.cos(a) * r, y, cz + Math.sin(a) * r);
+});
+
+class Mould {
+  constructor() { this.clear(); }
+  clear() { this.p = []; this.n = []; this.d = []; this.t = []; this.i = []; return this; }
+
+  // rings: arrays of points, all the same length. The workhorse: everything is a loft.
+  loft(rings, { along = true, tone = 0, closed = true } = {}) {
+    const base = this.p.length / 3, m = rings[0].length, R = rings.length;
+    const a = v3(), b = v3(), n = v3();
+    for (let j = 0; j < R; j++) for (let k = 0; k < m; k++) {
+      const q = rings[j][k];
+      const up = rings[Math.min(j + 1, R - 1)][k], dn = rings[Math.max(j - 1, 0)][k];
+      const rt = rings[j][closed ? (k + 1) % m : Math.min(k + 1, m - 1)], lf = rings[j][closed ? (k + m - 1) % m : Math.max(k - 1, 0)];
+      a.subVectors(up, dn); b.subVectors(rt, lf); n.crossVectors(a, b);
+      if (n.lengthSq() < 1e-16) n.set(0, 1, 0);
+      n.normalize();
+      const dir = (along ? a : b).normalize();
+      this.p.push(q.x, q.y, q.z); this.n.push(n.x, n.y, n.z); this.d.push(dir.x, dir.y, dir.z);
+      this.t.push(typeof tone === 'function' ? tone(j / (R - 1), k / m, q) : tone);
+    }
+    const w = closed ? m : m - 1;
+    for (let j = 0; j < R - 1; j++) for (let k = 0; k < w; k++) {
+      const x = base + j * m + k, y = base + j * m + (k + 1) % m;
+      this.i.push(x, y, x + m, y, y + m, x + m);
+    }
+    return this;
+  }
+
+  // turned on a wheel: profile is [[radius, height], ...]; flute adds gentle lobes round it
+  lathe(prof, { at = v3(), sides = 28, along = false, tone = 0, flute = 0, lobes = 10 } = {}) {
+    return this.loft(prof.map(([r, y]) => Array.from({ length: sides }, (_, k) => {
+      const a = k / sides * TAU, rr = r * (1 + flute * Math.cos(a * lobes));
+      return v3(at.x + Math.cos(a) * rr, at.y + y, at.z + Math.sin(a) * rr);
+    })), { along, tone });
+  }
+
+  // a tube along a path; r is a number or a function of 0..1
+  tube(path, r, { sides = 7, tone = 0, along = true, flatten = 1, up = null } = {}) {
+    const rings = [], t = v3(), x = v3(), y = v3(), ref = up ? up.clone() : v3(0.13, 0.31, 0.94).normalize();
+    for (let j = 0; j < path.length; j++) {
+      t.subVectors(path[Math.min(j + 1, path.length - 1)], path[Math.max(j - 1, 0)]).normalize();
+      x.crossVectors(t, ref); if (x.lengthSq() < 1e-6) x.set(1, 0, 0); x.normalize();
+      y.crossVectors(x, t).normalize();
+      if (!up) ref.copy(y);
+      const rad = typeof r === 'function' ? r(j / (path.length - 1)) : r;
+      rings.push(Array.from({ length: sides }, (_, k) => {
+        const a = k / sides * TAU;
+        return path[j].clone().addScaledVector(x, Math.cos(a) * rad * flatten).addScaledVector(y, Math.sin(a) * rad);
+      }));
+    }
+    return this.loft(rings, { along, tone });
+  }
+
+  quad(a, b, c, d, opt = {}) { return this.loft([[a, b], [d, c]], Object.assign({ closed: false }, opt)); }
+
+  box(c, s, { tone = 0, along = true } = {}) {
+    const P = (x, y, z) => v3(c.x + x * s.x / 2, c.y + y * s.y / 2, c.z + z * s.z / 2), o = { tone, along };
+    const q = (a, b, c2, d) => this.quad(P(...a), P(...b), P(...c2), P(...d), o);
+    q([-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]); q([1, -1, -1], [-1, -1, -1], [-1, 1, -1], [1, 1, -1]);
+    q([1, -1, 1], [1, -1, -1], [1, 1, -1], [1, 1, 1]); q([-1, -1, -1], [-1, -1, 1], [-1, 1, 1], [-1, 1, -1]);
+    q([-1, 1, 1], [1, 1, 1], [1, 1, -1], [-1, 1, -1]); q([-1, -1, -1], [1, -1, -1], [1, -1, 1], [-1, -1, 1]);
+    return this;
+  }
+
+  blob(c, r, { sides = 12, rings = 8, tone = 0, along = false } = {}) {
+    return this.loft(Array.from({ length: rings + 1 }, (_, j) => {
+      const f = j / rings * Math.PI;
+      return Array.from({ length: sides }, (_, k) => {
+        const a = k / sides * TAU;
+        return v3(c.x + Math.sin(f) * Math.cos(a) * r.x, c.y - Math.cos(f) * r.y, c.z + Math.sin(f) * Math.sin(a) * r.z);
+      });
+    }), { tone, along });
+  }
+
+  fill(g = new THREE.BufferGeometry()) {
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(this.n, 3));
+    g.setAttribute('aDir', new THREE.Float32BufferAttribute(this.d, 3));
+    g.setAttribute('aTone', new THREE.Float32BufferAttribute(this.t, 1));
+    g.setIndex(this.p.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(this.i, 1) : new THREE.Uint16BufferAttribute(this.i, 1));
+    return g;
+  }
+  mesh(material, layer = L_SOLID) {
+    const m = new THREE.Mesh(this.fill(), material);
+    m.frustumCulled = false; m.layers.set(layer);
+    return m;
+  }
+  // for things that change shape: pour new vertices into an existing mesh
+  recast(mesh) {
+    const g = mesh.geometry;
+    if (g.attributes.position && g.attributes.position.count === this.p.length / 3) {
+      g.attributes.position.copyArray(this.p).needsUpdate = true;
+      g.attributes.normal.copyArray(this.n).needsUpdate = true;
+      g.attributes.aDir.copyArray(this.d).needsUpdate = true;
+    } else { g.dispose(); mesh.geometry = this.fill(); }
+  }
+}
+
+class Wire {
+  constructor(seed = 1) { this.seed = seed * 97; this.clear(); }
+  clear() { this.p = []; this.g = []; this.a = []; this.b = []; this.c = []; this.i = []; this.count = this.seed; return this; }
+
+  /* w: width in drawn pixels. ww: width in the world, number or f(0..1).  p: pressure.
+     n: how many times the line is restated.  over: how far it overshoots its ends.
+     hid: how much of it shows through solid things.  bow: how loose the wobble is. */
+  line(pts, { w = 1.8, ww = 0, p = 0.75, n = 1, over = 0.02, ink = INK.umber, hid = 0.03, bow = 1 } = {}) {
+    const N = pts.length, T = v3();
+    for (let r = 0; r < n; r++) {
+      const base = this.p.length / 3, seed = ++this.count + r * 0.37;
+      let len = 0; for (let k = 1; k < N; k++) len += pts[k].distanceTo(pts[k - 1]);
+      for (let k = 0; k < N; k++) {
+        T.subVectors(pts[Math.min(k + 1, N - 1)], pts[Math.max(k - 1, 0)]);
+        if (T.lengthSq() < 1e-14) T.set(0, 1, 0);
+        T.normalize();
+        const u = k / (N - 1), q = pts[k].clone();
+        if (over && (k === 0 || k === N - 1)) q.addScaledVector(T, (k ? 1 : -1) * over * len * hash1(seed * 3.1 + k));
+        const W = typeof ww === 'function' ? ww(u) : ww;
+        for (const s of [-1, 1]) {
+          this.p.push(q.x, q.y, q.z); this.g.push(T.x, T.y, T.z);
+          this.a.push(u, s, seed, w); this.b.push(p, W, bow, hid); this.c.push(ink.x, ink.y, ink.z);
+        }
+        if (k < N - 1) { const x = base + k * 2; this.i.push(x, x + 1, x + 2, x + 1, x + 3, x + 2); }
+      }
+    }
+    return this;
+  }
+  fill(g = new THREE.BufferGeometry()) {
+    g.setAttribute('position', new THREE.Float32BufferAttribute(this.p, 3));
+    g.setAttribute('aRun', new THREE.Float32BufferAttribute(this.g, 3));
+    g.setAttribute('aA', new THREE.Float32BufferAttribute(this.a, 4));
+    g.setAttribute('aB', new THREE.Float32BufferAttribute(this.b, 4));
+    g.setAttribute('aInk', new THREE.Float32BufferAttribute(this.c, 3));
+    g.setIndex(this.p.length / 3 > 65535 ? new THREE.Uint32BufferAttribute(this.i, 1) : new THREE.Uint16BufferAttribute(this.i, 1));
+    return g;
+  }
+  mesh(material = wireMat, layer = L_WIRE) {
+    const m = new THREE.Mesh(this.fill(), material);
+    m.frustumCulled = false; m.layers.set(layer);
+    return m;
+  }
+  recast(mesh) {
+    const g = mesh.geometry;
+    if (g.attributes.position && g.attributes.position.count === this.p.length / 3) {
+      g.attributes.position.copyArray(this.p).needsUpdate = true;
+      g.attributes.aRun.copyArray(this.g).needsUpdate = true;
+    } else { g.dispose(); mesh.geometry = this.fill(); }
+  }
+}
+
+/* ------------------------------------------------------------------------------------
+   WIRE MATERIAL: a line in space becomes a mark on paper.
+   Each line keeps its wobble for about a second, then is found again somewhere slightly
+   different while the old one fades. uHold is that second, in drawn frames.
+   ------------------------------------------------------------------------------------ */
+
+const LINE_FS = `
+in vec4 vAt;                      // along, side, seed, width
+in vec3 vInk; in vec3 vP3;        // colour;  pressure, depth, see-through
+uniform float uLay;
+out vec4 o;
+void main(){
+  vec2 uv = gl_FragCoord.xy/uRes;
+  vec4 T = texelFetch(uTooth, ivec2(gl_FragCoord.xy), 0);
+  float z = textureLod(uGeo, uv, 0.).a;
+  float seen = vP3.y < z*1.012 + .022 ? 1. : vP3.z;
+  if(seen < .01 || T.a < .01) discard;
+  float grit = texture(uNoise, gl_FragCoord.xy/uPx*.012 + vAt.z*.17).a;
+  float body = smoothstep(1.1, .45, abs(vAt.y) + (grit-.5)*.6);
+  // pressure swells and dies along the line; the stick skips where it is light
+  float swell = texture(uNoise, vec2(vAt.x*.35 + vAt.z*.31, vAt.z*.073)).b;
+  float p = vP3.x*seen*(.4 + 1.05*smoothstep(.26,.7,swell));
+  float edge = 1.-sat(p);
+  float a = smoothstep(edge-.14, edge+.16, T.r)*body*sat(.35+p*1.1)*T.a*uLay;
+  o = vec4(vInk*a, a);
+}`;
+
+function wireMatter({ hold = 13, lay = 0.36, press = 1 } = {}) {
+  return matter({
+    blend: 'lay',
+    uniforms: { uHold: { value: hold }, uLay: { value: lay }, uPressK: { value: press } },
+    vs: `
+    in vec3 position, aRun, aInk; in vec4 aA, aB;
+    uniform mat4 modelMatrix, viewMatrix, projectionMatrix;
+    uniform float uHold, uPressK;
+    out vec4 vAt; out vec3 vInk, vP3;
+    void main(){
+      vec4 w = modelMatrix*vec4(position, 1.);
+      vec3 run = normalize(mat3(modelMatrix)*aRun);
+      vec4 c = projectionMatrix*viewMatrix*w, c2 = projectionMatrix*viewMatrix*vec4(w.xyz + run*.006, 1.);
+      vAt = vec4(aA.xyz, 1.); vP3 = vec3(0.); vInk = aInk;
+      gl_Position = vec4(3.,3.,3.,1.);
+      if(c.w < .05 || c2.w < .05) return;
+      float beat = floor(uTick/uHold + h1(aA.z)*7.);
+      vec3 r = dice(aA.z*64., beat, 3.);
+      vec2 s = c.xy/c.w*.5*uRes, s2 = c2.xy/c2.w*.5*uRes;
+      vec2 t = s2-s; t = length(t) < 1e-4 ? vec2(0,1) : normalize(t);
+      vec2 n = vec2(-t.y, t.x);
+      float wide = aA.w*uPx*mix(.65, 1.3, r.y) + aB.y*uRes.y*.5*projectionMatrix[1][1]/c.w;
+      wide = max(wide, .9*uPx);
+      // the wobble: one slow bow per restatement, plus a tremor
+      float bow = (textureLod(uNoise, vec2(aA.x*.16 + r.z*5., aA.z*.13 + r.y), 0.).b-.5)*7.;
+      float trem = (textureLod(uNoise, vec2(aA.x*1.1 + r.y*3., aA.z*.31), 0.).g-.5)*2.6;
+      s += n*(bow + trem)*uPx*.7*aB.z + n*aA.y*wide*.5;
+      vAt.w = wide;
+      vP3 = vec3(aB.x*uPressK*mix(.65,1.15,r.z), c.w, aB.w);
+      gl_Position = vec4(s/uRes*2., 0., 1.);
+    }`,
+    fs: LINE_FS
+  });
+}
+const wireMat = wireMatter();
+
+/* ------------------------------------------------------------------------------------
+   LIGHT
+   Four sources, each with its own colour, because shadows are only interesting when they
+   are the colour of something else:
+
+     lamp     hangs over the table. Full strength below, orange through the shade.
+     fire     somewhere behind us, low and red. It is the one that finds the chair.
+     window   blue, soft, no shadow.
+     the rest violet from above and brown from the floor.
+
+   The lamp and the fire each keep a depth map of what they can see.
+   ------------------------------------------------------------------------------------ */
+
+const SHADOW = 1024;
+function shadowLight(fov) {
+  return {
+    cam: new THREE.PerspectiveCamera(fov, 1, 0.05, 12),
+    map: target(SHADOW, SHADOW, { depthBuffer: true, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter }),
+    m: { value: new THREE.Matrix4() }, tex: { value: null }, pos: { value: v3() }, col: { value: v3() }
+  };
+}
+const lamp = shadowLight(128), fire = shadowLight(74);
+lamp.tex.value = lamp.map.texture; fire.tex.value = fire.map.texture;
+
+const LIGHT = {
+  uLampPos: lamp.pos, uLampCol: lamp.col, uLampM: lamp.m, uLampMap: lamp.tex,
+  uFirePos: fire.pos, uFireCol: fire.col, uFireM: fire.m, uFireMap: fire.tex,
+  uWinPos: { value: v3(-1.3, 1.6, -1.3) }, uWinCol: { value: v3() },
+  uAmbUp: { value: v3() }, uAmbDn: { value: v3() },
+  uGarden: { value: v3(0, 0, -8) }                     // how far away the other table is
+};
+
+const depthMat = matter({
+  depth: true,
+  uniforms: { uFrom: { value: v3() } },
+  vs: `
+  in vec3 position; uniform mat4 modelMatrix, viewMatrix, projectionMatrix; out vec3 vP;
+  void main(){ vec4 w = modelMatrix*vec4(position,1.); vP = w.xyz; gl_Position = projectionMatrix*viewMatrix*w; }`,
+  fs: `in vec3 vP; uniform vec3 uFrom; out vec4 o; void main(){ o = vec4(distance(vP, uFrom), 0., 0., 1.); }`
+});
+
+function castShadow(light, scene, aim, up) {
+  light.cam.position.copy(light.pos.value);
+  light.cam.up.copy(up);
+  light.cam.lookAt(aim);
+  light.cam.updateMatrixWorld();
+  light.cam.layers.set(L_SOLID); light.cam.layers.enable(L_GHOST);
+  light.m.value.multiplyMatrices(light.cam.projectionMatrix, light.cam.matrixWorldInverse);
+  depthMat.uniforms.uFrom.value.copy(light.pos.value);
+  scene.overrideMaterial = depthMat;
+  renderer.setRenderTarget(light.map);
+  renderer.clear();
+  renderer.render(scene, light.cam);
+  scene.overrideMaterial = null;
+}
+
+/* ------------------------------------------------------------------------------------
+   STUFF: the one surface material. What differs between a teacup and a wall is a short
+   piece of GLSL called its skin, which sets some of:
+     cA      its own colour          cGlow   light it gives off
+     cSheen  how glazed it is        cBroad  big strokes (1) or small touches (0)
+     cCare   how much the hand bothers with it
+     cWay    overrides the stroke direction, in world space, when not zero
+   ------------------------------------------------------------------------------------ */
+
+const STUFF_VS = `
+uniform mat4 modelMatrix, viewMatrix, projectionMatrix;
+out vec3 vP, vO, vN, vD; out float vT, vW;
+void place(vec3 o, vec3 n, vec3 d, float t){
+  mat3 m = mat3(modelMatrix);
+  vO = o; vP = (modelMatrix*vec4(o, 1.)).xyz; vN = m*n; vD = m*d; vT = t;
+  gl_Position = projectionMatrix*viewMatrix*vec4(vP, 1.); vW = gl_Position.w;
+}`;
+
+const STUFF_FS = `
+uniform vec3 cameraPosition;
+uniform mat4 viewMatrix, projectionMatrix;
+uniform vec3 uLampPos, uLampCol, uFirePos, uFireCol, uWinPos, uWinCol, uAmbUp, uAmbDn, uGarden;
+uniform mat4 uLampM, uFireM; uniform sampler2D uLampMap, uFireMap;
+in vec3 vP, vO, vN, vD; in float vT, vW;
+layout(location=0) out vec4 oWant;
+layout(location=1) out vec4 oGeo;
+
+vec3 cA, cGlow, cWay; float cSheen, cBroad, cCare;
+
+float open(sampler2D map, mat4 M, vec3 P, vec3 from, float soft, float bias){
+  vec4 s = M*vec4(P, 1.); if(s.w <= 0.) return 1.;
+  vec2 q = s.xy/s.w; if(abs(q.x) > .985 || abs(q.y) > .985) return 1.;
+  float d = distance(P, from), r = 0., a = dice(gl_FragCoord.x, gl_FragCoord.y, 2.).x*TAU;
+  for(int i=0;i<9;i++){
+    vec2 o = turn(vec2(sqrt((float(i)+.5)/9.), 0.), a + float(i)*2.4)*soft;
+    float z = textureLod(map, q*.5+.5+o, 0.).r;
+    r += z < .001 ? 1. : smoothstep(-bias*.5, 0., z + bias - d);
+  }
+  return r/9.;
+}
+
+vec3 lightAt(vec3 P, vec3 N, vec3 V, float sheen, out float gloss){
+  bool outside = P.z < -1.62;
+  vec3 lp = outside ? uLampPos + uGarden : uLampPos;
+  vec3 l = lp - P; float d = length(l); l /= d;
+  // below the rim it is bare bulb; anywhere else it has come through the shade
+  float bare = smoothstep(.10, .38, l.y);
+  float wrap = sat(dot(N,l)*.82 + .18);
+  float s = outside ? 1. : open(uLampMap, uLampM, P + N*.004, uLampPos, .006, .012);
+  vec3 through = vec3(1., .50, .20)*.30;
+  vec3 c = uLampCol*mix(through, vec3(1.), bare)*wrap/(.22 + d*d*1.15)*mix(1., s, bare);
+  vec3 h = normalize(l+V); gloss = pow(max(dot(N,h),0.), 46.)*sheen*s;
+  if(outside) return c*1.35 + vec3(.10,.17,.34)*(.55+.45*N.y);
+
+  l = uFirePos - P; d = length(l); l /= d;
+  s = open(uFireMap, uFireM, P + N*.006, uFirePos, .0075, .03);
+  c += uFireCol*s*sat(dot(N,l)*.9 + .1)/(.6 + d*d*.28);
+
+  l = uWinPos - P; d = length(l); l /= d;
+  c += uWinCol*sat(dot(N,l)*.7 + .3)/(.5 + d*d*.9);
+
+  c += mix(uAmbDn, uAmbUp, N.y*.5+.5);
+  return c;
+}
+
+vec2 onSheet(vec3 w){ vec4 c = projectionMatrix*viewMatrix*vec4(w,1.); return c.xy/c.w*uRes; }
+
+void settle(vec3 N){
+  vec3 V = normalize(cameraPosition - vP);
+  float gloss; vec3 L = lightAt(vP, N, V, cSheen, gloss);
+  vec3 col = pow(pow(max(cA,0.), vec3(2.2))*L, vec3(1./2.2));
+  col += gloss*vec3(1.,.95,.82) + cGlow;
+  // keep the brightest passages from going to plain white: they turn yellow first
+  float m = max(col.r, max(col.g, col.b));
+  if(m > .92) col = mix(col/m*.92, vec3(.99,.96,.86), 1.-exp(-(m-.92)*1.6));
+  vec3 way = dot(cWay,cWay) > 0. ? cWay : vD;
+  vec2 d = onSheet(vP + normalize(way)*.01) - onSheet(vP);
+  oWant = vec4(sat(col), sat(cCare));
+  oGeo = vec4(fold(length(d) < 1e-4 ? vec2(0,1) : normalize(d)), cBroad, vW);
+}`;
+
+function stuff({ colour = '#808080', broad = 0.4, sheen = 0, care = 1, skin = '', bend = '', rough = 0.06, helpers = '' } = {}) {
+  return matter({
+    depth: true,
+    uniforms: Object.assign({ uAlb: { value: rgb(colour) }, uFeel: { value: new THREE.Vector4(broad, sheen, care, rough) } }, LIGHT),
+    vs: 'in vec3 position, normal, aDir; in float aTone;' + STUFF_VS + `
+    void main(){ vec3 o = position; float t = uTime; ${bend} place(o, normal, aDir, aTone); }`,
+    fs: STUFF_FS + ORNAMENT + helpers + `
+    uniform vec3 uAlb; uniform vec4 uFeel;
+    void main(){
+      vec3 N = normalize(vN);
+      if(dot(N, cameraPosition - vP) < 0.) N = -N;
+      cA = uAlb; cGlow = vec3(0.); cWay = vec3(0.); cBroad = uFeel.x; cSheen = uFeel.y; cCare = uFeel.z;
+      ${skin}
+      cA = max(cA + vT + (texture(uNoise, vP.xy*.9 + vP.zz*.6).r-.5)*uFeel.w*2., 0.02);
+      settle(N);
+    }`
+  });
+}
+
+/* ------------------------------------------------------------------------------------
+   FINISH: last adjustments to what is wanted, in sheet space.
+   The air round the lamp, the parts left unfinished, and some unreasonable colour.
+   ------------------------------------------------------------------------------------ */
+
+const finishMat = matter({
+  vs: FLAT_VS,
+  uniforms: {
+    uRawWant: { value: null }, uRawGeo: { value: null },
+    uHalo: { value: new THREE.Vector4(0.5, 0.8, 0.3, 1) }, uLoosen: { value: 0 }
+  },
+  fs: `
+  in vec2 uv;
+  layout(location=0) out vec4 oWant;
+  layout(location=1) out vec4 oGeo;
+  uniform sampler2D uRawWant, uRawGeo;
+  uniform vec4 uHalo; uniform float uLoosen;
+  void main(){
+    vec4 w = texture(uRawWant, uv), g = texture(uRawGeo, uv);
+    vec2 asp = vec2(uRes.x/uRes.y, 1.), q = uv*asp;
+
+    // lamplight hangs in the air, and the hand goes round it rather than across
+    vec2 r = (uv-uHalo.xy)*asp; float d = length(r)/uHalo.z;
+    float air = exp(-d*d*1.4)*uHalo.w;
+    w.rgb += (1.-w.rgb)*vec3(.98,.60,.22)*air*.34;
+    float ring = smoothstep(2.1, .5, d)*smoothstep(.1,.35,d)*.8*smoothstep(1.2, 2.6, g.a);
+    vec2 tang = normalize(vec2(-r.y, r.x)+1e-5);
+    g.xy = mix(g.xy, fold(tang), ring);
+
+    // patches of colour with no excuse except that they help
+    vec3 n = vec3(texture(uNoise, q*1.9).r, texture(uNoise, q*2.3+.37).g, texture(uNoise, q*1.6+.71).r) - .5;
+    w.rgb = sat(w.rgb + (n - dot(n, vec3(.333)))*.21 + n.y*.05);
+    float L = dot(w.rgb, vec3(.3,.55,.15));
+    w.rgb = sat(mix(vec3(L), w.rgb, 1.22));
+    w.rgb = mix(w.rgb, w.rgb*w.rgb*(3.-2.*w.rgb), .22);
+
+    // the corners were never finished
+    float cloud = texture(uNoise, q*.62+.13).g - .5;
+    float c1 = length((uv-vec2(1.03,-.06))*vec2(1.25,1.)) + cloud*.45;
+    float c2 = length((uv-vec2(-.05,-.05))*vec2(1.7,1.1)) + cloud*.4;
+    float c3 = length((uv-vec2(1.04,1.06))*vec2(1.5,1.3)) + cloud*.35;
+    w.a *= smoothstep(.15,.36,c1)*smoothstep(.10,.32,c2)*smoothstep(.02,.18,c3);
+    w.a *= texture(uTooth, uv).a;
+    oWant = w; oGeo = g;
+  }`
+});
+
+/* ------------------------------------------------------------------------------------
+   ORNAMENT
+   The patterns in the room, as GLSL skins. The motifs are few and they repeat on purpose:
+   the bird on the cup is the bird on the wall, the rose on the cloth is the rose on the
+   lampshade. It is a room where somebody chose everything, over a long time.
+   Distances are signed: negative is inside the motif.
+   ------------------------------------------------------------------------------------ */
+
+const ORNAMENT = `
+float ink(float d){ float w = fwidth(d)*.75 + 1e-5; return smoothstep(w, -w, d); }
+float oval(vec2 p, vec2 r){ return (length(p/r)-1.)*min(r.x, r.y); }
+
+float rosette(vec2 p, float n, float r){
+  float a = atan(p.y, p.x);
+  return length(p) - r*(.64 + .36*abs(cos(a*n*.5)));
+}
+// a pointed leaf standing on its stalk: r.x half width, r.y half height
+float leafy(vec2 p, vec2 r){
+  vec2 q = abs(p)/r;
+  return (q.x - (1.-q.y*q.y)*(p.y > 0. ? .85+.15*q.y : 1.))*r.x;
+}
+// a small round-breasted bird, about one unit long, facing +x
+float birdie(vec2 p){
+  float b = oval(turn(p-vec2(.03,.0), -.22), vec2(.30,.165));
+  b = min(b, length(p-vec2(.29,.145)) - .112);
+  b = min(b, max(abs(p.y-.135+.25*(p.x-.38)) - (.53-p.x)*.26, max(.34-p.x, p.x-.53)));
+  vec2 t = turn(p-vec2(-.40,-.115), -.27);
+  b = min(b, max(abs(t.y) - (.05+.10*sat(-t.x+.12)), abs(t.x)-.2));
+  b = min(b, oval(turn(p-vec2(-.10,.17), .75), vec2(.25,.078)));
+  return b;
+}
+float birdWing(vec2 p){ return oval(turn(p-vec2(-.05,.02), -.30), vec2(.20,.075)); }
+
+// a rose with two leaves; colours go straight on to cA
+void sprig(vec2 q, float r, vec3 petal, vec3 heart, vec3 green){
+  float lf = min(leafy(turn(q-vec2(r*1.25,-r*.35), 1.25), vec2(r*.34, r*.8)),
+                 leafy(turn(q-vec2(-r*1.2,-r*.5), -1.15), vec2(r*.34, r*.8)));
+  lf = min(lf, leafy(turn(q-vec2(r*.2,-r*1.35), .25), vec2(r*.30, r*.7)));
+  cA = mix(cA, green, ink(lf));
+  cA = mix(cA, petal, ink(rosette(q, 5., r)));
+  // the spiral in the middle of a drawn rose
+  float a = atan(q.y,q.x), l = length(q)/r;
+  float sp = abs(fract(l*2.1 - a/TAU + .1)-.5);
+  cA = mix(cA, petal*.62, ink((sp-.13)*r)*step(l,.72)*.8);
+  cA = mix(cA, heart, ink(length(q)-r*.17));
+}
+
+// snow, falling past: three depths of it
+float snowing(vec2 p){
+  float s = 0.;
+  for(float k=0.;k<3.;k++){
+    float f = 5.+k*4.;
+    vec2 q = p*f + vec2(sin(uTime*.21+k*2.+p.y*.7)*.8 + uTime*.05*f*.2, uTime*(.34+.07*k)*f*.42);
+    vec2 i = floor(q); vec3 r = dice(i.x+500., i.y+50000., k+3.);
+    s = max(s, (1.-smoothstep(.06,.13,length(fract(q)-.2-r.xy*.6)))*step(r.z,.55));
+  }
+  return s;
+}
+`;
+
+/* -- skins ------------------------------------------------------------------------------ */
+
+const SKIN = {
+
+  // sea-green paper with a trellis of stems. The leaves, flowers and birds are not printed
+  // here: they are pieces, and they are only resting on it.
+  wall: `
+    vec2 p = vO.xy;
+    float n = texture(uNoise, p*.7).r;
+    cA = mix(vec3(.270,.480,.445), vec3(.375,.585,.490), smoothstep(.3,.7,n));
+    cA *= 1.-.10*smoothstep(.36,.40,abs(fract(p.x/.1)-.5));
+    float best = 9.;
+    for(float k=-1.;k<=1.;k++){
+      float c = floor(p.x/.3+.5)+k;
+      best = min(best, abs(p.x - c*.3 - .062*sin(p.y*TAU/.42 + c*PI)) - .0062);
+    }
+    cA = mix(cA, vec3(.56,.60,.34), ink(best)*.85);
+    cWay = vec3(.30, 1., 0.);`,
+
+  dado: `
+    vec2 p = vO.xy;
+    float u = abs(fract(p.x/.46)-.5)*.46, v = p.y;
+    float panel = max(u-.175, abs(v-.44)-.27);
+    cA *= 1. + .16*ink(panel+.0) - .34*ink(abs(panel)-.008) - .2*ink(abs(panel+.032)-.004);
+    cWay = panel < 0. ? vec3(.05,1.,0.) : vec3(1.,.05,0.);`,
+
+  floor: `
+    float b = vO.x/.125 + .02*sin(vO.z*3.);
+    float id = floor(b);
+    cA *= .80 + .42*h1(id*3.7) ;
+    cA *= 1.-.55*ink((abs(fract(b)-.5)-.47)*-.125);
+    cWay = vec3(.02,0.,1.);`,
+
+  rug: `
+    float r = length(vO.xz*vec2(1.,1.25)), a = atan(vO.z*1.25, vO.x);
+    vec3 wine = vec3(.46,.13,.17), blue = vec3(.16,.24,.40), bone = vec3(.82,.70,.52), och = vec3(.76,.50,.22);
+    cA = wine;
+    float band = abs(r-.98);
+    cA = mix(cA, blue, ink(band-.12));
+    float u = (fract(a/TAU*34.)-.5)*TAU*.98/34.;
+    cA = mix(cA, bone, ink(max(abs(u)+abs(r-.98), 0.)-.052));
+    cA = mix(cA, wine, ink(abs(u)+abs(r-.98)-.026));
+    cA = mix(cA, och, max(ink(abs(band-.125)-.008), ink(abs(r-1.16)-.01)));
+    float m = floor(r/.15); float n = max(4., floor(m*6.));
+    vec2 q = vec2((fract(a/TAU*n + m*.5)-.5)*TAU*r/n, (fract(r/.15)-.5)*.15);
+    if(r < .84) sprig(q, .034, mix(och, vec3(.80,.36,.32), mod(m,2.)), bone, vec3(.20,.34,.32));
+    cCare *= .9;
+    cWay = vec3(-sin(a),0.,cos(a));`,
+
+  // the tablecloth. s is distance from the middle of the table, measured along the cloth,
+  // so that the pattern goes over the edge and down the folds without noticing.
+  cloth: `
+    float r = length(vO.xz), a = atan(vO.z, vO.x), R = max(r, .04);
+    float s = vO.y > .728 ? r : .668 + (.742-vO.y)*1.02;
+    vec3 linen = vec3(.925,.880,.800), red = vec3(.74,.15,.14), pink = vec3(.90,.55,.52), och = vec3(.86,.60,.20);
+    vec3 green = vec3(.30,.44,.27), blue = vec3(.17,.31,.60);
+    cA = linen;
+    // the weave: a blue-grey check, washed nearly away
+    float ck = max(smoothstep(.40,.46,abs(fract(vO.x/.052)-.5)), smoothstep(.40,.46,abs(fract(vO.z/.052)-.5)));
+    if(s < .5) cA = mix(cA, vec3(.66,.70,.80), ck*.42);
+    // middle medallion
+    cA = mix(cA, pink, ink(abs(s-.115)-.006));
+    if(s < .11) sprig(vO.xz, .046, red, och, green);
+    // two garlands on the table, one on the drop
+    for(int i=0;i<3;i++){
+      float s0 = i==0 ? .225 : i==1 ? .395 : .86, n = i==0 ? 7. : i==1 ? 13. : 15.;
+      float vine = abs(s - s0 + .022 - .016*sin(a*n)) - .0032;
+      if(abs(s-s0) < .075) cA = mix(cA, green, ink(vine));
+      vec2 q = vec2((fract(a/TAU*n + float(i)*.31)-.5)*TAU*(i==2 ? .70 : R)/n, s0-s);
+      if(abs(q.y) < .075) sprig(q, i==2 ? .042 : .031, i==1 ? pink : red, och, green);
+    }
+    // border: red, with cream diamonds between two blue lines
+    if(s > .495 && s < .615){
+      float b = abs(s-.555), n = 46., u = (fract(a/TAU*n)-.5)*TAU*.555/n;
+      cA = mix(cA, red, ink(b-.040));
+      cA = mix(cA, linen, ink(abs(u)*1.05+b-.031));
+      cA = mix(cA, blue, ink(abs(u)+b-.0125));
+      cA = mix(cA, blue, ink(abs(b-.051)-.0042));
+    }
+    // hem: narrow stripes, then scallops, then lace
+    if(s > .955){
+      float n = 58., u = fract(a/TAU*n)-.5;
+      cA = mix(cA, red, ink(abs(s-.972)-.006));
+      cA = mix(cA, blue, ink(abs(s-.990)-.004));
+      float sc = s - 1.020 - .022*cos(u*TAU);
+      cA = mix(cA, red, ink(sc)*step(1.0,s));
+      cA = mix(cA, pink, ink(length(vec2(u*TAU*.70/n, s-1.052))-.010));
+    }
+    if(vO.y > .728) cWay = vec3(1.,0.,.25);`,
+
+  shade: `
+    float a = atan(vO.z, vO.x), n = 10., y = vO.y;                  // y runs 0 at the rim to about .26
+    float u = abs(fract(a/TAU*n)-.5);                               // 0 mid-panel .. .5 at a rib
+    float R = length(vO.xz);
+    vec3 hot = mix(vec3(1.,.80,.36), vec3(.86,.33,.12), smoothstep(.02,.24,y));
+    cA = vec3(.5,.22,.1);
+    vec3 c = hot;
+    float band = ink(abs(y-.036)-.024);
+    c = mix(c, vec3(.72,.14,.12), band);
+    vec2 q = vec2((fract(a/TAU*n*2.)-.5)*TAU*R/(n*2.), y-.036);
+    c = mix(c, vec3(1.,.84,.50), ink(rosette(q, 5., .020)));
+    c = mix(c, vec3(.60,.12,.12), ink(length(q)-.006));
+    vec2 k = vec2((fract(a/TAU*n)-.5)*TAU*R/n, y-.125);
+    float lf = min(leafy(k-vec2(0.,.028), vec2(.016,.042)), min(leafy(turn(k-vec2(.026,-.008),-.8), vec2(.012,.03)), leafy(turn(k-vec2(-.026,-.008),.8), vec2(.012,.03))));
+    c = mix(c, vec3(.30,.30,.12), ink(lf)*.8);
+    c = mix(c, vec3(.76,.16,.13), ink(rosette(k+vec2(0.,.026),5.,.017)));
+    c *= 1.-.55*smoothstep(.455,.485,u);
+    cGlow = c*.86; cBroad = .1;`,
+
+  // lace, hanging against the night. The holes are the colour of outside.
+  lace: `
+    vec2 p = vO.xy;
+    vec2 c = p/vec2(.15,.17); float row = floor(c.y); c.x += mod(row,2.)*.5;
+    vec2 q = (fract(c)-.5)*vec2(.15,.17);
+    float net = max(smoothstep(.34,.46,abs(fract((p.x+p.y)/.021)-.5)), smoothstep(.34,.46,abs(fract((p.x-p.y)/.021)-.5)));
+    float w = .30 + .34*net;
+    float l = length(q);
+    w = max(w, ink(rosette(q, 6., .044))*.98);
+    w = mix(w, .35, ink(l-.011));
+    w = max(w, ink(abs(l-.058)-.0045)*.9);
+    float a = atan(q.y,q.x);
+    w = max(w, ink(length(vec2((fract(a/TAU*12.)-.5)*TAU*.068/12.*1.6, l-.068))-.0065)*.9);
+    w = max(w, ink(birdie(vec2(q.x+.0, p.y-1.145)/.085)*.085)*step(p.y,1.23));
+    cA = mix(vec3(.16,.22,.40), vec3(.93,.92,.96), w);
+    cBroad = .15;`,
+
+  // outside. It is snowing there.
+  night: `
+    vec2 p = vO.xy;
+    float h = p.y;
+    vec3 sky = mix(vec3(.36,.43,.60), vec3(.085,.135,.285), smoothstep(.6,3.6,h));
+    float tr = 1.15 + .55*texture(uNoise, vec2(p.x*.11,.3)).r + .5*texture(uNoise, vec2(p.x*.6,.6)).g;
+    sky = mix(sky, vec3(.085,.145,.215), smoothstep(.06,-.06, h-tr));
+    cA = vec3(0.); cGlow = mix(sky, vec3(.86,.90,.97), snowing(p)*.85);
+    cWay = vec3(.25,1.,0.); cBroad = .6;`,
+
+  snow: `
+    cA = vec3(.80,.85,.94);
+    cGlow = vec3(0.); cWay = vec3(1.,0.,.12);`,
+
+  // The picture on the wall is a picture of this picture.
+  picture: `
+    vec2 q = vO.xy/vec2(.36,.2025) + .5;
+    vec4 h = textureLod(uHave, q, .5);
+    cA = h.rgb + PAPER*(1.-h.a);
+    cGlow = cA*.10; cBroad = .05;`,
+
+  tea: `
+    vec2 p = vO.xz; float r = length(p);
+    float tide = sin(p.x*190. + uTime*.8 + 1.4*sin(p.y*90.-uTime*.5))*sin(p.y*150.-uTime*.6);
+    cA = mix(vec3(.52,.22,.07), vec3(.30,.11,.05), smoothstep(.02,.05,r));
+    cA += .07*tide;
+    // a moon, though there is no moon
+    cGlow = vec3(.95,.93,.80)*ink(length(p-vec2(-.014+.002*tide,.012))-.0105);
+    cBroad = 0.; cSheen = .3;`,
+
+  letter: `
+    vec2 p = vO.xz;
+    float row = fract(p.y/.0135), w = texture(uNoise, vec2(p.x*9., floor(p.y/.0135)*.37)).a;
+    cA = vec3(.93,.90,.84);
+    float on = step(abs(p.y), .062)*step(abs(p.x+.004*sin(p.y*400.)), .050 - .02*h1(floor(p.y/.0135)));
+    cA = mix(cA, vec3(.22,.26,.44), on*smoothstep(.34,.2,abs(row-.5+ (w-.5)*.6))*step(.42,w));
+    cWay = vec3(1.,0.,0.); cBroad = 0.;`,
+
+  gilt: `
+    float g = texture(uNoise, vO.xy*7.).r;
+    cA = mix(vec3(.50,.31,.12), vec3(.90,.70,.30), smoothstep(.32,.68,g)); cBroad = .05;`,
+
+  pear: `
+    float y = vO.y, side = dot(normalize(vO.xz+1e-4), vec2(.75,.65));
+    vec3 a = vec3(.80,.74,.26), b = vec3(.80,.34,.17), g = vec3(.48,.56,.22);
+    cA = mix(mix(g, a, smoothstep(-.8,.4,side)), b, smoothstep(.15,.95,side)*.75);
+    cA *= 1.-.22*smoothstep(.56,.64,texture(uNoise, vO.xy*11.+vO.z*5.).a); cBroad = .05; cSheen = .35;`,
+
+  orange: `
+    cA = mix(vec3(.93,.48,.11), vec3(.80,.27,.07), smoothstep(.4,.65,texture(uNoise, vO.xz*5.).r));
+    cA *= 1.-.14*step(.6, texture(uNoise, vO.xy*22.).a); cBroad = .05; cSheen = .5;`
+};
+
+/* China: cream, with cobalt bands at given heights and, if asked, a ring of painted birds.
+   They fly. Slowly enough that you would have to look away and back to be sure. */
+function china({ bands = [], birds = null, sprigs = null, dots = null, tint = [0.93, 0.915, 0.88] } = {}) {
+  const f = x => Number(x).toFixed(4);
+  let s = `
+    float a = atan(vO.z, vO.x), y = vO.y, R = length(vO.xz);
+    const vec3 cobalt = vec3(.115,.225,.560), rosy = vec3(.80,.27,.25), leafg = vec3(.28,.46,.36);
+    cA = vec3(${tint.map(f).join(',')}); cSheen = .9; cBroad = .05;`;
+  for (const [y, w, c = 'cobalt'] of bands) s += `
+    cA = mix(cA, ${c}, ink(abs(y-${f(y)})-${f(w)}));`;
+  if (dots) s += `
+    { float n = ${f(dots[1])}, u = (fract(a/TAU*n)-.5)*TAU*${f(dots[2])}/n; cA = mix(cA, cobalt, ink(length(vec2(u, y-${f(dots[0])}))-${f(dots[3])})); }`;
+  if (sprigs) s += `
+    { float n = ${f(sprigs[1])}, u = (fract(a/TAU*n+${f(sprigs[4] || 0)})-.5)*TAU*${f(sprigs[2])}/n; sprig(vec2(u, y-${f(sprigs[0])}), ${f(sprigs[3])}, rosy, vec3(.95,.78,.35), leafg); }`;
+  if (birds) s += `
+    { float n = ${f(birds[1])}, t = a/TAU*n + uTime*${f(birds[4] || 0.022)}, i = floor(t);
+      vec2 q = vec2(-(fract(t)-.5)*TAU*${f(birds[2])}/n, y-${f(birds[0])} - ${f(birds[3] * 0.16)}*sin(uTime*.5 + i*2.1))/${f(birds[3])};
+      q.y -= .04*sin(uTime*2.2 + i*1.7);
+      cA = mix(cA, cobalt, ink(birdie(q)*${f(birds[3])}));
+      cA = mix(cA, vec3(.80,.84,.93), ink(birdWing(q)*${f(birds[3])})*.8); }`;
+  return s;
+}
+
+// The flat rim of a saucer or a plate: pattern runs on radius rather than height.
+function chinaFlat({ rings = [], sprigs = null, birds = null } = {}) {
+  const f = x => Number(x).toFixed(4);
+  let s = `
+    float a = atan(vO.z, vO.x), R = length(vO.xz);
+    const vec3 cobalt = vec3(.115,.225,.560), rosy = vec3(.80,.27,.25), leafg = vec3(.28,.46,.36);
+    cA = vec3(.93,.915,.88); cSheen = .7; cBroad = .05;`;
+  for (const [r, w, c = 'cobalt'] of rings) s += `
+    cA = mix(cA, ${c}, ink(abs(R-${f(r)})-${f(w)}));`;
+  if (sprigs) s += `
+    { float n = ${f(sprigs[1])}, u = (fract(a/TAU*n)-.5)*TAU*R/n; sprig(vec2(u, R-${f(sprigs[0])}), ${f(sprigs[2])}, rosy, vec3(.95,.78,.35), leafg); }`;
+  if (birds) s += `
+    { float n = ${f(birds[1])}, t = a/TAU*n - uTime*.018; vec2 q = vec2((fract(t)-.5)*TAU*R/n, R-${f(birds[0])})/${f(birds[2])}; cA = mix(cA, cobalt, ink(birdie(q)*${f(birds[2])})); }`;
+  return s;
+}
+
+/* ------------------------------------------------------------------------------------
+   FURNITURE
+   Everything in the room, in metres. Each function returns a Group: solid parts first, then
+   the lines that a hand would add knowing what the thing is.
+   ------------------------------------------------------------------------------------ */
+
+const TABLE_R = 0.66, TABLE_Y = 0.742;
+
+const group = (...kids) => { const g = new THREE.Group(); g.add(...kids); return g; };
+const put = (o, x, y, z, yaw = 0, s = 1) => { o.position.set(x, y, z); o.rotation.y = yaw; o.scale.setScalar(s); return o; };
+
+/* -- the cloth -------------------------------------------------------------------------- */
+
+// how far the cloth stands out at angle a, d metres below the edge of the table
+function drape(a, d) {
+  const f = 0.5 + 0.5 * Math.sin(a * 11 + 0.9 * Math.sin(a * 3 + 1) + 0.4 * Math.sin(a * 5));
+  const g = 0.5 + 0.5 * Math.sin(a * 23 + 2 * Math.sin(a * 2));
+  const open = ramp(0, 0.3, d);
+  return TABLE_R + 0.008 + d * 0.1 + (Math.pow(f, 1.4) * 0.105 + g * 0.016 - 0.03) * open;
+}
+const hemAt = a => 0.425 + 0.018 * Math.sin(a * 2 + 0.6) + 0.012 * Math.sin(a * 11 + 0.9 * Math.sin(a * 3 + 1));
+
+function tablecloth() {
+  const m = new Mould(), w = new Wire(1), SIDES = 176, die = Dice(5);
+  const tops = [];
+  for (const r of [0.004, 0.12, 0.25, 0.4, 0.52, 0.61, 0.648]) tops.push(ringXZ(r, TABLE_Y + 0.0015 * Math.sin(r * 40), SIDES));
+  tops.push(ringXZ(TABLE_R + 0.002, TABLE_Y - 0.006, SIDES));
+  for (let j = 1; j <= 12; j++) tops.push(Array.from({ length: SIDES }, (_, k) => {
+    const a = k / SIDES * TAU, d = j / 12 * hemAt(a), r = drape(a, d);
+    return v3(Math.cos(a) * r, TABLE_Y - 0.006 - d, Math.sin(a) * r);
+  }));
+  m.loft(tops, { along: true });
+
+  const on = (a, d, out = 0.004) => { const r = drape(a, d) + out; return v3(Math.cos(a) * r, TABLE_Y - 0.006 - d, Math.sin(a) * r); };
+  // the table edge, felt through the cloth, and the hem
+  for (let k = 0; k < 8; k++) {
+    const a0 = k / 8 * TAU, a1 = a0 + TAU / 8 * 1.1;
+    w.line(loopXZ(TABLE_R - 0.002, TABLE_Y + 0.001, 18, 0, 0, a0, a1), { w: 2.1, p: 0.62, ink: k % 2 ? INK.plum : INK.slate, n: 1 });
+    w.line(Array.from({ length: 41 }, (_, i) => on(lerp(a0, a1, i / 40), hemAt(lerp(a0, a1, i / 40)))), { w: 2.1, p: 0.8, ink: k % 3 ? INK.wine : INK.plum, n: 2 });
+  }
+  // folds: the dark side of each, then a light on its crest
+  for (let k = 0; k < 400; k++) {
+    const a = k / 400 * TAU, f = drape(a, 0.4), l = drape(a - 0.012, 0.4), r = drape(a + 0.012, 0.4);
+    const ridge = f > l && f >= r, valley = f < l && f <= r;
+    if (!ridge && !valley) continue;
+    const top = die.in(0.03, 0.1), run = Array.from({ length: 9 }, (_, i) => on(a + 0.012 * Math.sin(i), lerp(top, hemAt(a) * die.in(0.8, 1), i / 8)));
+    w.line(run, valley ? { w: 3, p: 0.62, ink: die.pick([INK.plum, INK.slate, INK.night]), n: 1 } : { w: 2.6, p: 0.5, ink: INK.chalk });
+  }
+  // lace edging: a chain of loops below the hem
+  const LOOPS = 116;
+  for (let k = 0; k < LOOPS; k++) {
+    const a0 = k / LOOPS * TAU, a1 = (k + 1) / LOOPS * TAU, am = (a0 + a1) / 2;
+    const p0 = on(a0, hemAt(a0)), p2 = on(a1, hemAt(a1)), p1 = on(am, hemAt(am) + 0.03);
+    w.line(thread([p0, p0.clone().lerp(p1, 0.7), p1, p2.clone().lerp(p1, 0.7), p2], 8), { w: 1.5, p: 0.85, ink: INK.white, over: 0 });
+    w.line(thread([on(am, hemAt(am) + 0.005), on(am, hemAt(am) + 0.019)], 3), { w: 1.2, p: 0.6, ink: INK.white, over: 0 });
+  }
+  // embroidery, stitched on top of the print: curls between the roses, French knots
+  for (const [s0, n, size, ink] of [[0.31, 18, 0.03, INK.pine], [0.46, 26, 0.022, INK.sea], [0.165, 10, 0.02, INK.ochre]]) {
+    for (let k = 0; k < n; k++) {
+      const a = (k + 0.5 * (n % 4 === 2)) / n * TAU, c = v3(Math.cos(a) * s0, TABLE_Y + 0.003, Math.sin(a) * s0), dir = k % 2 ? 1 : -1, curl = [];
+      for (let i = 0; i <= 14; i++) { const t = i / 14, b = a + dir * t * TAU * 1.15, r = size * (1 - 0.75 * t); curl.push(v3(c.x + Math.cos(b) * r, c.y, c.z + Math.sin(b) * r)); }
+      w.line(curl, { w: 1.4, p: 0.7, ink, over: 0 });
+    }
+  }
+  return group(m.mesh(stuff({ skin: SKIN.cloth, broad: 0.22, rough: 0.05 })), w.mesh());
+}
+
+/* -- china ------------------------------------------------------------------------------- */
+
+// rings round a turned profile: rims and feet, the places where a line always goes
+function rims(w, list, opt = {}) {
+  for (const [r, y, width = 1.8, ink = INK.night, p = 0.8, n = 2] of list) {
+    w.line(loopXZ(r, y, 30, 0, 0, 0.3, 0.3 + TAU * 1.04), Object.assign({ w: width, p, ink, n, over: 0.01 }, opt));
+  }
+}
+
+function teacup() {
+  const cup = new Mould(), plate = new Mould(), tea = new Mould(), metal = new Mould(), w = new Wire(2);
+  cup.lathe([[0.001, 0.017], [0.026, 0.017], [0.029, 0.013], [0.026, 0.026], [0.039, 0.04], [0.051, 0.062], [0.0575, 0.086], [0.0555, 0.087], [0.048, 0.06], [0.03, 0.035], [0.001, 0.031]], { sides: 36 });
+  const ear = thread([v3(0.052, 0.077, 0), v3(0.076, 0.083, 0), v3(0.087, 0.066, 0), v3(0.073, 0.046, 0), v3(0.046, 0.043, 0)], 16);
+  cup.tube(ear, 0.0042, { sides: 6 });
+  tea.lathe([[0.001, 0.0762], [0.03, 0.0762], [0.0528, 0.0764]], { sides: 24 });
+  plate.lathe([[0.001, 0.002], [0.04, 0.002], [0.046, 0.006], [0.075, 0.012], [0.098, 0.021], [0.0985, 0.0225], [0.074, 0.0155], [0.044, 0.0105], [0.001, 0.0105]], { sides: 40 });
+  rims(w, [[0.057, 0.087, 2.1, INK.night, 0.9], [0.0535, 0.0768, 1.3, INK.rust, 0.6, 1], [0.0275, 0.0145, 1.6, INK.night, 0.7, 1], [0.098, 0.022, 2.1, INK.night, 0.85], [0.05, 0.0118, 1.3, INK.slate, 0.5, 1]]);
+  w.line(ear.map(p => p.clone().add(v3(0.004, 0.003, 0))), { w: 1.8, p: 0.9, ink: INK.night, n: 2 });
+  w.line(ear.map(p => p.clone().lerp(v3(0.06, 0.062, 0), 0.16)), { w: 1.4, p: 0.7, ink: INK.night });
+  w.line(loopXZ(0.056, 0.0868, 10, 0, 0, 3.3, 4.3), { w: 2.4, p: 1, ink: INK.chalk, n: 2 });
+  // spoon resting in the saucer
+  const stem = thread([v3(-0.06, 0.02, 0.045), v3(-0.02, 0.026, 0.078), v3(0.05, 0.027, 0.103), v3(0.085, 0.029, 0.114)], 12);
+  metal.tube(stem, u => 0.0022 + 0.0016 * Math.pow(u, 6), { sides: 5 });
+  metal.blob(v3(-0.074, 0.0165, 0.036), v3(0.017, 0.003, 0.011));
+  w.line(stem, { w: 1.6, p: 0.85, ink: INK.umber, n: 1 }); w.line(stem.map(p => p.clone().add(v3(0, 0.002, -0.001))), { w: 1.2, p: 0.8, ink: INK.chalk });
+  w.line(loopXZ(0.0145, 0.019, 16, -0.074, 0.036), { w: 1.4, p: 0.8, ink: INK.umber });
+  return group(
+    cup.mesh(stuff({ skin: china({ bands: [[0.0825, 0.0018], [0.0405, 0.0012], [0.03, 0.0008, 'rosy']], birds: [0.0605, 7, 0.051, 0.0265] }) })),
+    plate.mesh(stuff({ skin: chinaFlat({ rings: [[0.095, 0.0018], [0.0655, 0.0011], [0.0495, 0.0008, 'rosy']], birds: [0.081, 13, 0.023] }) })),
+    tea.mesh(stuff({ skin: SKIN.tea }), L_AIRY),
+    metal.mesh(stuff({ colour: '#b9b3ab', sheen: 1, broad: 0 })), w.mesh());
+}
+
+function teapot() {
+  const m = new Mould(), w = new Wire(3);
+  const prof = [[0.001, 0.004], [0.048, 0.0], [0.052, 0.01], [0.085, 0.038], [0.104, 0.076], [0.098, 0.112], [0.066, 0.142], [0.046, 0.15]];
+  m.lathe(prof, { sides: 40, flute: 0.018, lobes: 12 });
+  m.lathe([[0.052, 0.148], [0.047, 0.16], [0.024, 0.176], [0.008, 0.181], [0.006, 0.188], [0.014, 0.197], [0.012, 0.208], [0.001, 0.212]], { sides: 24 });
+  const spout = thread([v3(0.082, 0.056, 0), v3(0.128, 0.066, 0), v3(0.147, 0.108, 0), v3(0.163, 0.145, 0), v3(0.184, 0.155, 0)], 16);
+  m.tube(spout, u => 0.021 - 0.0115 * u, { sides: 9 });
+  const ear = thread([v3(-0.078, 0.128, 0), v3(-0.108, 0.162, 0), v3(-0.15, 0.142, 0), v3(-0.15, 0.092, 0), v3(-0.122, 0.054, 0), v3(-0.088, 0.048, 0)], 22);
+  m.tube(ear, u => 0.0075 - 0.002 * Math.sin(u * Math.PI), { sides: 7 });
+  rims(w, [[0.051, 0.15, 1.9, INK.night, 0.85], [0.05, 0.005, 1.8, INK.night, 0.7, 1], [0.014, 0.199, 1.5, INK.night, 0.8, 1], [0.103, 0.083, 1.1, INK.cobalt, 0.5, 1]]);
+  // flutes of the body
+  for (let k = 0; k < 12; k++) { const a = (k + 0.5) / 12 * TAU; w.line(thread(prof.slice(2).map(([r, y]) => v3(Math.cos(a) * r * 0.99, y, Math.sin(a) * r * 0.99)), 10), { w: 1.2, p: 0.42, ink: INK.slate, hid: 0 }); }
+  w.line(spout.map(p => p.clone().add(v3(0.012, -0.01, 0))), { w: 1.8, p: 0.8, ink: INK.night }); w.line(spout.map((p, i) => p.clone().add(v3(-0.012 + i * 0.0004, 0.012, 0))), { w: 1.6, p: 0.7, ink: INK.night });
+  w.line(ear.map(p => p.clone().add(v3(-0.004, 0.004, 0))), { w: 1.9, p: 0.9, ink: INK.night, n: 2 });
+  w.line([v3(-0.05, 0.128, 0.07), v3(-0.066, 0.104, 0.078), v3(-0.07, 0.085, 0.077)], { w: 3.4, p: 1, ink: INK.chalk, n: 2 });
+  return group(m.mesh(stuff({ skin: china({ bands: [[0.135, 0.0022], [0.122, 0.0012], [0.026, 0.0024], [0.168, 0.0015, 'rosy']], sprigs: [0.079, 6, 0.1, 0.0235, 0.1], dots: [0.1285, 44, 0.085, 0.0028] }) })), w.mesh());
+}
+
+function jug() {
+  const m = new Mould(), w = new Wire(4), die = Dice(19);
+  const prof = [[0.001, 0.004], [0.042, 0.0], [0.046, 0.012], [0.071, 0.045], [0.078, 0.086], [0.06, 0.132], [0.042, 0.163], [0.043, 0.186], [0.055, 0.208], [0.052, 0.208], [0.04, 0.186]];
+  m.lathe(prof, { sides: 34 });
+  const ear = thread([v3(0.05, 0.198, 0), v3(0.088, 0.196, 0), v3(0.102, 0.15, 0), v3(0.078, 0.1, 0)], 16);
+  m.tube(ear, 0.0058, { sides: 6 });
+  rims(w, [[0.054, 0.208, 2, INK.pine, 0.9], [0.044, 0.006, 1.6, INK.pine, 0.7, 1], [0.042, 0.168, 1.2, INK.pine, 0.5, 1]]);
+  w.line(ear.map(p => p.clone().add(v3(0.004, 0.003, 0))), { w: 1.9, p: 0.85, ink: INK.pine, n: 2 });
+  // glaze that ran, and stopped
+  for (let k = 0; k < 18; k++) { const a = k / 18 * TAU; w.line(straight(v3(Math.cos(a) * 0.072, 0.1, Math.sin(a) * 0.072), v3(Math.cos(a) * 0.08, 0.09 - die.in(0.01, 0.04), Math.sin(a) * 0.08), 3), { w: 2.6, p: 0.7, ink: INK.pine, hid: 0 }); }
+
+  // one cut branch, out of season
+  const twigs = [], buds = [];
+  (function grow(from, dir, len, r, level) {
+    const pts = [from.clone()], at = from.clone(), d = dir.clone(), n = 9, kx = die() * 30, kz = die() * 30;
+    for (let i = 1; i <= n; i++) {
+      d.x += wander(i * 0.5 + kx, 3) * 0.2; d.z += wander(i * 0.5 + kz, 4) * 0.16; d.y += 0.05 - 0.03 * level; d.normalize();
+      at.addScaledVector(d, len / n); pts.push(at.clone());
+      if (level < 3 && i > 2 && i < n && die() < 0.55) {
+        const s = die.sign(), out = v3(d.x * 0.55 - d.y * s * 0.75, d.y * 0.6 + d.x * s * 0.4 + 0.18, d.z + die.mid(0, 0.5)).normalize();
+        grow(at.clone(), out, len * die.in(0.34, 0.58), r * 0.6, level + 1);
+      }
+      if (level > 0 && i > 2 && die() < 0.62) buds.push([at.clone(), die()]);
+    }
+    twigs.push([pts, r, level]);
+  })(v3(0.005, 0.13, 0), v3(-0.22, 1, 0.05).normalize(), 0.5, 0.0058, 0);
+  for (const [pts, r, level] of twigs) w.line(thread(pts, 14), { w: 1.1, ww: u => 2 * r * (1 - 0.6 * u), p: 0.95, ink: level ? INK.umber : INK.black, n: 2, hid: 0.05 });
+
+  // the blossom is its own mesh, because it opens and closes
+  const bw = new Wire(5);
+  for (const [p, s] of buds) {
+    const R = 0.011 + 0.009 * s;
+    for (let k = 0; k < 5; k++) {
+      const a = k / 5 * TAU + s * 6, o = v3(Math.cos(a) * R, Math.sin(a) * R, 0.004);
+      bw.line([p.clone().addScaledVector(o, 0.25), p.clone().addScaledVector(o, 0.7), p.clone().add(o)], { w: 2.2, ww: 0.0085, p: 0.95, ink: [INK.pink, INK.white, INK.rose][Math.floor(s * 17 + k) % 3], over: 0, hid: 0 });
+    }
+    bw.line([p, p.clone().add(v3(0.002, 0.001, 0.005))], { w: 3, p: 1, ink: INK.red, over: 0, hid: 0 });
+  }
+  const blossom = bw.mesh(wireMatter({ hold: 17, lay: 0.42 }));
+  const g = group(m.mesh(stuff({ colour: '#4f8f83', sheen: 0.9, broad: 0.05, skin: `float y = vO.y; cA = mix(vec3(.80,.74,.58), cA, smoothstep(.052,.068,y + .012*sin(atan(vO.z,vO.x)*9.)));` })), w.mesh(), blossom);
+  g.userData.blossom = blossom;
+  return g;
+}
+
+function fruitBowl() {
+  const bowl = new Mould(), w = new Wire(6);
+  bowl.lathe([[0.001, 0.004], [0.052, 0.0], [0.055, 0.01], [0.034, 0.022], [0.05, 0.038], [0.105, 0.06], [0.143, 0.088], [0.145, 0.0915], [0.138, 0.09], [0.1, 0.066], [0.001, 0.05]], { sides: 40, flute: 0.02, lobes: 16 });
+  rims(w, [[0.144, 0.0905, 2.1, INK.night, 0.85], [0.053, 0.004, 1.6, INK.night, 0.7, 1], [0.035, 0.022, 1.3, INK.night, 0.6, 1]]);
+  const g = group(bowl.mesh(stuff({ skin: china({ bands: [[0.0845, 0.0024], [0.076, 0.0012], [0.013, 0.002]], birds: [0.0635, 11, 0.118, 0.021, -0.016] }) })), w.mesh());
+  const pear = () => {
+    const m = new Mould(), pw = new Wire(7);
+    m.lathe([[0.001, -0.042], [0.02, -0.041], [0.038, -0.024], [0.042, -0.002], [0.034, 0.022], [0.021, 0.042], [0.015, 0.058], [0.008, 0.066], [0.001, 0.066]], { sides: 18 });
+    const stalk = thread([v3(0, 0.062, 0), v3(0.003, 0.078, 0), v3(0.011, 0.092, 0)], 5);
+    pw.line(stalk, { w: 2.4, p: 0.95, ink: INK.umber, n: 2 });
+    return group(m.mesh(stuff({ skin: SKIN.pear })), pw.mesh());
+  };
+  const orange = r => {
+    const m = new Mould(), ow = new Wire(8);
+    m.blob(v3(), v3(r, r * 0.95, r), { sides: 18, rings: 12 });
+    ow.line([v3(-0.004, r * 0.93, 0.004), v3(0.004, r * 0.93, 0.002)], { w: 3, p: 0.9, ink: INK.pine, n: 2 });
+    return group(m.mesh(stuff({ skin: SKIN.orange })), ow.mesh());
+  };
+  const place = (o, x, y, z, rx, rz, ry = 0) => { o.position.set(x, y, z); o.rotation.set(rx, ry, rz); g.add(o); };
+  place(orange(0.039), -0.07, 0.104, 0.035, 0.3, 0.2); place(orange(0.041), 0.052, 0.106, 0.056, 0.4, -0.3);
+  place(orange(0.037), 0.0, 0.108, -0.06, 0, 0.1); place(pear(), -0.012, 0.142, 0.01, 0.25, 0.5, 0.4);
+  place(pear(), 0.075, 0.122, -0.022, 0.1, -0.95, 0.5); place(pear(), -0.075, 0.12, -0.04, -0.2, 0.7, 2.2);
+  // one bunch of something dark, hanging over the side
+  const gm = new Mould(), gw = new Wire(9), die = Dice(77);
+  for (let i = 0; i < 26; i++) {
+    const t = i / 26, c = v3(0.135 + die.mid(0, 0.022) + 0.012 * t, 0.112 - 0.085 * t + die.mid(0, 0.012), 0.052 + die.mid(0, 0.026) * (1 - t * 0.6)), r = die.in(0.0095, 0.0125);
+    gm.blob(c, v3(r, r, r), { sides: 8, rings: 6, tone: die.mid(0, 0.06) });
+    gw.line([c.clone().add(v3(-r * 0.5, r * 0.5, r * 0.8)), c.clone().add(v3(-r * 0.2, r * 0.65, r * 0.8))], { w: 1.9, p: 0.9, ink: INK.sky, over: 0 });
+  }
+  gw.line(thread([v3(0.1, 0.118, 0.04), v3(0.125, 0.128, 0.05), v3(0.14, 0.115, 0.055)], 6), { w: 1.8, p: 0.9, ink: INK.umber });
+  g.add(gm.mesh(stuff({ colour: '#56365f', sheen: 0.7, broad: 0 })), gw.mesh());
+  return g;
+}
+
+// A plate with a cut pear and a knife. Somebody was in the middle of this.
+function plateAndPear() {
+  const p = new Mould(), f = new Mould(), k = new Mould(), h = new Mould(), w = new Wire(10);
+  p.lathe([[0.001, 0.003], [0.07, 0.003], [0.078, 0.007], [0.118, 0.015], [0.119, 0.0168], [0.076, 0.0105], [0.001, 0.0075]], { sides: 44 });
+  rims(w, [[0.1185, 0.0165, 2, INK.wine, 0.8], [0.077, 0.0095, 1.3, INK.wine, 0.45, 1]]);
+  // half a pear, lying on its back
+  const half = [];
+  const out = [[0.001, -0.046], [0.024, -0.04], [0.036, -0.02], [0.037, 0.0], [0.028, 0.022], [0.017, 0.04], [0.011, 0.052], [0.001, 0.056]];
+  for (const [r, z] of out) half.push(Array.from({ length: 9 }, (_, i) => { const a = Math.PI + i / 8 * Math.PI; return v3(Math.cos(a) * r, 0.036 + Math.sin(a) * r * 0.75, z); }));
+  f.loft(half, { closed: false, tone: 0 });
+  const cut = new Mould(); cut.loft(out.map(([r, z]) => [v3(-r, 0.0362, z), v3(0, 0.0368, z), v3(r, 0.0362, z)]), { closed: false, along: true });
+  w.line(thread([...out.map(([r, z]) => v3(r, 0.037, z)), ...out.slice(0, -1).reverse().map(([r, z]) => v3(-r, 0.037, z))], 34), { w: 1.8, p: 0.85, ink: INK.sap, n: 2, over: 0 });
+  for (const s of [-1, 1]) w.line(thread([v3(0.002 * s, 0.0375, -0.026), v3(0.009 * s, 0.0375, -0.012), v3(0.003 * s, 0.0375, 0.004), v3(0.0, 0.0375, 0.03)], 8), { w: 1.2, p: 0.6, ink: INK.ochre });
+  for (const s of [-1, 1]) w.line([v3(0.004 * s, 0.038, -0.018), v3(0.0055 * s, 0.038, -0.01)], { w: 3, p: 1, ink: INK.umber, over: 0 });
+  const pear = group(f.mesh(stuff({ skin: SKIN.pear })), cut.mesh(stuff({ colour: '#f2e6b4', broad: 0.1 })));
+  // the knife, half off the plate
+  k.loft([[v3(0.02, 0.019, 0.03), v3(0.02, 0.019, 0.046)], [v3(0.1, 0.02, 0.034), v3(0.1, 0.02, 0.052)], [v3(0.135, 0.021, 0.043), v3(0.135, 0.021, 0.05)]].map(r => r.map(q => q.clone().add(v3(-0.06, 0, 0.012)))), { closed: false });
+  h.tube(straight(v3(-0.04, 0.019, 0.05), v3(-0.12, 0.02, 0.038), 5), u => 0.0055 + 0.002 * Math.sin(u * 3), { sides: 6 });
+  w.line(straight(v3(-0.04, 0.021, 0.059), v3(0.074, 0.022, 0.06), 6), { w: 1.8, p: 0.9, ink: INK.night, n: 2 }); w.line(straight(v3(-0.04, 0.021, 0.043), v3(0.05, 0.021, 0.047), 6), { w: 1.3, p: 0.9, ink: INK.chalk });
+  const g = group(p.mesh(stuff({ skin: chinaFlat({ rings: [[0.1145, 0.002, 'rosy'], [0.082, 0.001, 'rosy']], sprigs: [0.098, 10, 0.0115] }) })), pear, k.mesh(stuff({ colour: '#c3c4c8', sheen: 1, broad: 0 })), h.mesh(stuff({ colour: '#3a2a26', broad: 0 })), w.mesh());
+  pear.position.set(0.006, -0.004, -0.018); pear.rotation.y = 0.9;
+  return g;
+}
+
+function letterAndGlasses() {
+  const m = new Mould(), e = new Mould(), w = new Wire(11);
+  // a sheet that has been folded in three and does not want to lie flat
+  const rows = []; for (let j = 0; j <= 9; j++) { const z = lerp(-0.075, 0.075, j / 9), y = 0.003 + 0.013 * Math.abs(Math.sin((j / 9) * 3 * Math.PI)) * (j > 6 ? 1.5 : 0.6); rows.push([v3(-0.056, y, z), v3(0, y + 0.001, z), v3(0.056, y, z)]); }
+  m.loft(rows, { closed: false });
+  const edge = [...rows.map(r => r[0]), ...rows.slice().reverse().map(r => r[2]), rows[0][0]];
+  w.line(edge, { w: 1.6, p: 0.75, ink: INK.umber, n: 2, over: 0 });
+  for (const j of [3, 6]) w.line([rows[j][0], rows[j][2]], { w: 1.2, p: 0.5, ink: INK.slate });
+  e.quad(v3(0.01, 0.0015, 0.02), v3(0.13, 0.0015, -0.01), v3(0.146, 0.0015, 0.06), v3(0.026, 0.0015, 0.09));
+  const c = [v3(0.01, 0.0025, 0.02), v3(0.13, 0.0025, -0.01), v3(0.146, 0.0025, 0.06), v3(0.026, 0.0025, 0.09)];
+  for (let i = 0; i < 4; i++) w.line([c[i], c[(i + 1) % 4]], { w: 1.5, p: 0.7, ink: INK.umber });
+  w.line([c[0], v3(0.082, 0.003, 0.047), c[1]], { w: 1.3, p: 0.6, ink: INK.umber });
+  // reading glasses, folded on top of it
+  const G = v3(0.02, 0.017, 0.05);
+  for (const s of [-1, 1]) {
+    w.line(loopXZ(0.0185, G.y + 0.004, 22, G.x + s * 0.024, G.z), { w: 1.9, p: 0.95, ink: INK.black, n: 2, over: 0.01 });
+    w.line(thread([v3(G.x + s * 0.043, G.y + 0.005, G.z), v3(G.x + s * 0.03, G.y + 0.008, G.z - 0.03), v3(G.x - s * 0.028, G.y + 0.006, G.z - 0.034 - s * 0.004)], 9), { w: 1.7, p: 0.9, ink: INK.black });
+    w.line([v3(G.x + s * 0.024 - 0.008, G.y + 0.005, G.z - 0.006), v3(G.x + s * 0.024 + 0.003, G.y + 0.005, G.z + 0.008)], { w: 2, p: 0.9, ink: INK.chalk });
+  }
+  w.line(thread([v3(G.x - 0.006, G.y + 0.006, G.z - 0.003), v3(G.x, G.y + 0.009, G.z - 0.007), v3(G.x + 0.006, G.y + 0.006, G.z - 0.003)], 5), { w: 1.9, p: 0.95, ink: INK.black });
+  return group(m.mesh(stuff({ skin: SKIN.letter })), e.mesh(stuff({ colour: '#cfe0e4', broad: 0.1 })), w.mesh());
+}
+
+function sugarBowl() {
+  const m = new Mould(), w = new Wire(12);
+  m.lathe([[0.001, 0.002], [0.03, 0.0], [0.033, 0.008], [0.054, 0.03], [0.057, 0.05], [0.047, 0.067], [0.043, 0.071], [0.049, 0.075], [0.03, 0.09], [0.007, 0.098], [0.011, 0.108], [0.001, 0.114]], { sides: 26 });
+  rims(w, [[0.048, 0.073, 1.8, INK.wine, 0.85], [0.032, 0.004, 1.4, INK.wine, 0.6, 1]]);
+  for (const s of [-1, 1]) { const ear = thread([v3(s * 0.052, 0.058, 0), v3(s * 0.072, 0.06, 0), v3(s * 0.07, 0.04, 0), v3(s * 0.054, 0.034, 0)], 9); m.tube(ear, 0.0034, { sides: 5 }); w.line(ear, { w: 1.6, p: 0.8, ink: INK.wine }); }
+  return group(m.mesh(stuff({ skin: china({ bands: [[0.062, 0.0016, 'rosy'], [0.02, 0.0014, 'rosy']], sprigs: [0.041, 7, 0.056, 0.0125] }) })), w.mesh());
+}
+
+/* -- the lamp ----------------------------------------------------------------------------- */
+
+const SHADE_R = 0.285;
+function hangingLamp() {
+  const m = new Mould(), b = new Mould(), c = new Mould(), w = new Wire(13), die = Dice(8), N = 10;
+  // ten panels, pinched at the ribs; y = 0 at the rim
+  const prof = [[SHADE_R, 0], [SHADE_R - 0.004, 0.02], [SHADE_R - 0.022, 0.07], [0.215, 0.12], [0.15, 0.17], [0.088, 0.212], [0.062, 0.24], [0.06, 0.262]];
+  const scallop = a => 0.013 * Math.abs(Math.sin(a * N / 2));
+  m.loft(prof.map(([r, y], j) => Array.from({ length: 80 }, (_, k) => {
+    const a = k / 80 * TAU, u = Math.abs((a / TAU * N) % 1 - 0.5) * 2, rr = r * (1 + 0.03 * (1 - u) - 0.012 * u);
+    return v3(Math.cos(a) * rr, y - (j < 2 ? scallop(a) : 0), Math.sin(a) * rr);
+  })), { along: true });
+  b.blob(v3(0, 0.055, 0), v3(0.036, 0.046, 0.036), { sides: 14, rings: 9 });
+  c.lathe([[0.066, 0.26], [0.07, 0.268], [0.05, 0.282], [0.016, 0.29], [0.012, 0.31], [0.004, 0.32]], { sides: 16 });
+  for (let k = 0; k < N; k++) {
+    const a = k / N * TAU;
+    w.line(thread(prof.map(([r, y]) => v3(Math.cos(a) * r * 1.0, y, Math.sin(a) * r * 1.0)), 14), { w: 2.1, p: 0.8, ink: INK.rust, n: 2, hid: 0 });
+    const edge = Array.from({ length: 13 }, (_, i) => { const q = a + i / 12 * TAU / N; return v3(Math.cos(q) * SHADE_R * 1.012, -scallop(q), Math.sin(q) * SHADE_R * 1.012); });
+    w.line(edge, { w: 2.5, p: 0.95, ink: INK.wine, n: 2, hid: 0.15, over: 0 });
+  }
+  rims(w, [[0.062, 0.262, 1.8, INK.umber, 0.8, 1], [SHADE_R - 0.016, 0.066, 1.4, INK.wine, 0.55, 1]], { hid: 0 });
+  // the fringe: threads in four colours, every fourth one carrying beads
+  const T = 190;
+  for (let k = 0; k < T; k++) {
+    const a = k / T * TAU, r = SHADE_R * 1.008, y = -scallop(a), l = (0.066 + 0.012 * Math.sin(k * 0.7)) * (k % 4 ? 1 : 1.22), sway = die.mid(0, 0.006);
+    const p0 = v3(Math.cos(a) * r, y, Math.sin(a) * r), p1 = p0.clone().add(v3(sway, -l, die.mid(0, 0.005)));
+    w.line([p0, p0.clone().lerp(p1, 0.5).add(v3(sway * 0.4, 0, 0)), p1], { w: 1.4, p: 0.85, ink: [INK.red, INK.ochre, INK.straw, INK.wine][k % 4], over: 0, hid: 0.25, bow: 0.4 });
+    if (k % 4 === 0) for (const f of [0.55, 1.02]) { const q = p0.clone().lerp(p1, f); w.line([q, q.clone().add(v3(0.0012, -0.004, 0))], { w: 4.6, p: 1, ink: f > 1 ? INK.red : INK.lemon, over: 0, hid: 0.2, bow: 0 }); }
+  }
+  // cord, plaited, going up out of the picture
+  for (const s of [0, Math.PI]) w.line(Array.from({ length: 60 }, (_, i) => v3(0.004 * Math.cos(i * 0.6 + s), 0.32 + i * 0.016, 0.004 * Math.sin(i * 0.6 + s))), { w: 1.7, p: 0.8, ink: s ? INK.wine : INK.umber, bow: 0.6 });
+  const inside = new Mould();
+  inside.loft(prof.slice(0, 6).map(([r, y]) => ringXZ(r * 0.975, y, 40)), { along: false });
+  return group(
+    m.mesh(stuff({ skin: SKIN.shade }), L_AIRY), inside.mesh(stuff({ colour: '#d9a050', skin: 'cGlow = mix(vec3(1.,.88,.52), vec3(.95,.55,.2), smoothstep(0.,.17,vO.y))*.9; cBroad = .2;' }), L_AIRY),
+    b.mesh(stuff({ skin: 'cGlow = vec3(1.,.97,.80); cBroad = 0.;' }), L_AIRY), c.mesh(stuff({ colour: '#7a5128', sheen: 0.8, broad: 0 }), L_AIRY), w.mesh());
+}
+
+/* -- the chair ------------------------------------------------------------------------------
+   Bentwood, cane seat. Faces -x. Nobody is in it.
+   ------------------------------------------------------------------------------------------ */
+
+function bentwoodChair() {
+  const m = new Mould(), seat = new Mould(), w = new Wire(14), SY = 0.465;
+  const bend = (pts, r, n = 30, ink = INK.black, heavy = 1) => {
+    const path = thread(pts, n), thick = r;
+    if (typeof r === 'function') r = r(0.5);
+    m.tube(path, thick, { sides: 7 });
+    w.line(path.map(p => p.clone().add(v3(0, r * 0.7, r * 0.7))), { w: 1.7, p: 0.85 * heavy, ink, n: 2 });
+    w.line(path.map(p => p.clone().add(v3(0, -r * 0.7, r * 0.5))), { w: 1.3, p: 0.6 * heavy, ink: INK.wine });
+    w.line(path.map(p => p.clone().add(v3(-r * 0.5, r * 0.4, r))), { w: 1.3, p: 0.45, ink: INK.orange });
+    return path;
+  };
+  const mirror = pts => [...pts, ...pts.slice(0, -1).reverse().map(p => v3(p.x, p.y, -p.z))];
+  // the back: one steamed length from foot to foot
+  bend(mirror([v3(0.215, 0.0, 0.19), v3(0.19, 0.25, 0.178), v3(0.18, 0.46, 0.172), v3(0.212, 0.66, 0.183), v3(0.25, 0.82, 0.165), v3(0.275, 0.925, 0.095), v3(0.282, 0.952, 0)]), 0.0145, 64);
+  // inside it, a second loop that turns back on itself in two scrolls
+  const scroll = [v3(0.182, 0.47, 0.085), v3(0.2, 0.6, 0.115), v3(0.228, 0.73, 0.12), v3(0.25, 0.835, 0.085), v3(0.256, 0.872, 0.03), v3(0.25, 0.845, -0.004), v3(0.239, 0.79, 0.006), v3(0.234, 0.765, 0.042), v3(0.239, 0.79, 0.068), v3(0.244, 0.81, 0.052)];
+  bend(scroll, 0.0095, 46); bend(scroll.map(p => v3(p.x, p.y, -p.z)), 0.0095, 46);
+  // a heart-shaped loop low in the back
+  bend(mirror([v3(0.19, 0.5, 0), v3(0.2, 0.575, 0.05), v3(0.212, 0.645, 0.052), v3(0.216, 0.668, 0.022), v3(0.21, 0.632, 0)]), 0.0075, 34, INK.umber);
+  for (const s of [-1, 1]) bend([v3(-0.165, SY - 0.02, s * 0.145), v3(-0.18, 0.28, s * 0.158), v3(-0.205, 0.1, s * 0.172), v3(-0.222, 0, s * 0.178)], u => 0.0165 - 0.005 * u, 16);
+  bend(loopXZ(0.158, 0.235, 16, 0.0, 0), 0.0085, 40, INK.umber, 0.8);
+  // braces, a pair of quarter circles under the seat
+  for (const s of [-1, 1]) bend([v3(-0.172, 0.3, s * 0.152), v3(-0.12, 0.4, s * 0.155), v3(0, 0.435, s * 0.162), v3(0.1, 0.4, s * 0.168), v3(0.182, 0.3, s * 0.174)], 0.0065, 18, INK.umber, 0.7);
+  // seat
+  m.tube(loopXZ(0.2, SY, 40), 0.0165, { sides: 7 });
+  seat.lathe([[0.001, SY - 0.004], [0.19, SY + 0.002]], { sides: 30 });
+  w.line(loopXZ(0.213, SY + 0.006, 40), { w: 2.2, p: 0.95, ink: INK.black, n: 2 }); w.line(loopXZ(0.187, SY + 0.01, 40), { w: 1.5, p: 0.75, ink: INK.umber, n: 1 });
+  for (let k = -8; k <= 8; k++) {                                          // the weave of the cane
+    const x = k * 0.0215, h = Math.sqrt(Math.max(0, 0.187 * 0.187 - x * x));
+    w.line([v3(x, SY + 0.006, -h), v3(x, SY + 0.006, h)], { w: 1.1, p: 0.6, ink: INK.umber }); w.line([v3(-h, SY + 0.006, x), v3(h, SY + 0.006, x)], { w: 1.1, p: 0.5, ink: INK.ochre });
+  }
+  return group(m.mesh(stuff({ colour: '#5b2f22', sheen: 0.75, broad: 0.05 })), seat.mesh(stuff({ colour: '#c79a56', broad: 0.1 })), w.mesh());
+}
+
+/* The one who is not in the chair. Only the fire can see them. Every minute or so they
+   lift a cup, and the rest of the time they breathe. */
+function sitter() {
+  const m = new Mould(), mesh = new THREE.Mesh(new THREE.BufferGeometry(), depthMat);
+  mesh.frustumCulled = false; mesh.layers.set(L_GHOST);
+  mesh.userData.pose = t => {
+    const sip = bump(0.18, 0.28, 0.44, 0.56, fract(t / 47)), look = bump(0.66, 0.72, 0.86, 0.94, fract(t / 47));
+    const air = 0.006 * Math.sin(t * 1.25), nod = 0.03 * sip - 0.035 * look;
+    m.clear();
+    const spine = thread([v3(0.05, 0.47), v3(0.085, 0.62), v3(0.09 - air, 0.8), v3(0.055 - air, 0.96 + air * 0.5), v3(0.035, 1.04 + air * 0.5)], 14);
+    m.tube(spine, u => [0.135, 0.12, 0.105, 0.112, 0.122, 0.118, 0.07, 0.048][Math.min(7, Math.floor(u * 7.99))], { sides: 12, flatten: 1.25 });
+    const neck = v3(0.02, 1.06 + air * 0.5), head = v3(-0.012 + nod * 0.5, 1.178 + air * 0.5 - Math.abs(nod) * 0.3, 0);
+    m.tube([spine[14], neck, head], 0.045, { sides: 8 });
+    m.blob(head, v3(0.086, 0.108, 0.076), { sides: 14, rings: 10 });
+    m.blob(head.clone().add(v3(0.082, 0.052, 0)), v3(0.05, 0.048, 0.048), { sides: 10, rings: 7 });            // hair, put up
+    m.blob(head.clone().add(v3(0.02, 0.045, 0)), v3(0.088, 0.082, 0.08), { sides: 12, rings: 8 });
+    const face = (dx, dy) => head.clone().add(v3(dx, dy + (dx * nod * 2.2), 0));
+    m.tube([face(-0.066, 0.03), face(-0.098, -0.006), face(-0.112, -0.022), face(-0.082, -0.03)], u => 0.0165 - 0.006 * u, { sides: 6 });   // nose
+    m.blob(face(-0.076, -0.052), v3(0.015, 0.01, 0.02)); m.blob(face(-0.066, -0.084), v3(0.021, 0.018, 0.028));                          // mouth, chin
+    // arms: one in the lap, one with the cup
+    const lap = v3(-0.17, 0.6, 0.06), up = v3(-0.142, 1.088, -0.02), rest = v3(-0.24, 0.79, -0.05), hand = rest.clone().lerp(up, sip);
+    for (const [sh, el, h] of [[v3(0.05, 0.97, 0.15), v3(0.03, 0.72, 0.2), lap], [v3(0.04, 0.97, -0.14), v3(-0.02 - 0.05 * sip, 0.74 + 0.11 * sip, -0.2), hand]])
+      m.tube(thread([sh, el, h], 10), u => 0.05 - 0.022 * u, { sides: 8 });
+    m.blob(hand, v3(0.03, 0.03, 0.03));
+    m.lathe([[0.012, 0], [0.026, 0.012], [0.033, 0.034], [0.031, 0.034]], { at: hand.clone().add(v3(-0.022, 0.004, 0)), sides: 12 });
+    // skirt and knees
+    for (const s of [-1, 1]) m.tube(thread([v3(0.03, 0.5, s * 0.07), v3(-0.2, 0.545, s * 0.09), v3(-0.36, 0.5, s * 0.085), v3(-0.36, 0.26, s * 0.08), v3(-0.35, 0.05, s * 0.08)], 12), u => 0.09 - 0.03 * u, { sides: 9 });
+    m.recast(mesh);
+  };
+  mesh.userData.pose(0);
+  return mesh;
+}
+
+/* ------------------------------------------------------------------------------------
+   THE ROOM
+   A back wall with a window in it, and whatever is fixed to it. The wall stands at z = WALL.
+   ------------------------------------------------------------------------------------ */
+
+const WALL = -1.45, WIN = { x: -1.3, w: 0.92, y0: 0.98, y1: 2.2 };
+const TOP = 3.7;                       // high enough for a tall narrow sheet
+
+function walls() {
+  const paper = new Mould(), dado = new Mould(), wood = new Mould(), w = new Wire(20), die = Dice(40);
+  const x0 = -4.4, x1 = 4.6, a = WIN.x - WIN.w / 2, b = WIN.x + WIN.w / 2;
+  const sheetOf = (l, r, lo, hi) => paper.quad(v3(l, lo, WALL), v3(r, lo, WALL), v3(r, hi, WALL), v3(l, hi, WALL));
+  sheetOf(x0, a, 0.84, TOP); sheetOf(b, x1, 0.84, TOP); sheetOf(a, b, 0.84, WIN.y0); sheetOf(a, b, WIN.y1, TOP);
+  dado.quad(v3(x0, 0, WALL + 0.015), v3(x1, 0, WALL + 0.015), v3(x1, 0.85, WALL + 0.015), v3(x0, 0.85, WALL + 0.015));
+  wood.box(v3(0.1, 0.862, WALL + 0.03), v3(9, 0.04, 0.06), { along: false }); wood.box(v3(0.1, 0.06, WALL + 0.03), v3(9, 0.12, 0.045), { along: false });
+  // rail and skirting, drawn in lengths, the way you would shift your chair along
+  for (let x = x0; x < x1; x += 0.8) {
+    const q = x + 0.85;
+    for (const [y, z, width, p, ink] of [[0.883, 0.06, 2.2, 0.85, INK.umber], [0.842, 0.06, 1.9, 0.8, INK.wine], [0.862, 0.062, 1.4, 0.5, INK.straw], [0.122, 0.055, 1.8, 0.7, INK.umber]])
+      w.line(straight(v3(x, y, WALL + z), v3(q, y, WALL + z), 6), { w: width, p, ink, hid: 0 });
+  }
+  for (let i = -9; i < 10; i++) {
+    const c = (i + 0.5) * 0.46, z = WALL + 0.02;
+    for (const [g, p, ink] of [[0, 0.75, INK.wine], [0.034, 0.5, INK.ochre]]) {
+      const l = c - 0.175 + g, r = c + 0.175 - g, lo = 0.17 + g, hi = 0.71 - g;
+      const pts = [v3(l, lo, z), v3(r, lo, z), v3(r, hi, z), v3(l, hi, z)];
+      for (let k = 0; k < 4; k++) w.line(straight(pts[k], pts[(k + 1) % 4], 5), { w: 1.6, p: p * die.in(0.7, 1.1), ink, hid: 0 });
+    }
+  }
+  return group(paper.mesh(stuff({ skin: SKIN.wall, broad: 0.55, rough: 0.04 }), L_AIRY),
+    dado.mesh(stuff({ colour: '#8d7386', skin: SKIN.dado, broad: 0.5 }), L_AIRY),
+    wood.mesh(stuff({ colour: '#a98f8c', broad: 0.3 }), L_AIRY), w.mesh());
+}
+
+function floorAndRug() {
+  const f = new Mould(), r = new Mould(), w = new Wire(21), die = Dice(41);
+  f.quad(v3(-4.4, 0, WALL), v3(4.6, 0, WALL), v3(4.6, 0, 2.2), v3(-4.4, 0, 2.2));
+  r.lathe([[0.001, 0.008], [0.4, 0.008], [0.85, 0.008], [1.2, 0.007]], { sides: 64 });
+  for (let k = 0; k < 70; k++) { const x = -4.2 + k * 0.125; w.line(straight(v3(x, 0.002, WALL + 0.02), v3(x, 0.002, 1.6), 8), { w: 1.4, p: die.in(0.3, 0.65), ink: INK.umber, hid: 0 }); }
+  // tassels at the edge of the rug
+  for (let k = 0; k < 150; k++) { const a = k / 150 * TAU, p = v3(Math.cos(a) * 1.2, 0.01, Math.sin(a) * 0.96); w.line([p, p.clone().multiplyScalar(1.055).setY(0.004)], { w: 2, p: 0.8, ink: k % 3 ? INK.straw : INK.wine, over: 0.1, hid: 0 }); }
+  const rug = r.mesh(stuff({ skin: SKIN.rug, broad: 0.15 }), L_AIRY); rug.scale.set(1, 1, 0.8);
+  return group(f.mesh(stuff({ colour: '#a8743f', skin: SKIN.floor, broad: 0.6 }), L_AIRY), rug, w.mesh());
+}
+
+function windowAndCurtains() {
+  const m = new Mould(), w = new Wire(22), a = WIN.x - WIN.w / 2, b = WIN.x + WIN.w / 2, mid = (WIN.y0 + WIN.y1) / 2;
+  const jamb = { along: true }, rail = { along: false };
+  m.box(v3(a - 0.035, mid, WALL + 0.02), v3(0.075, WIN.y1 - WIN.y0 + 0.14, 0.07), jamb); m.box(v3(b + 0.035, mid, WALL + 0.02), v3(0.075, WIN.y1 - WIN.y0 + 0.14, 0.07), jamb);
+  m.box(v3(WIN.x, WIN.y1 + 0.035, WALL + 0.02), v3(WIN.w + 0.15, 0.08, 0.08), rail);
+  m.box(v3(WIN.x, WIN.y0 - 0.02, WALL + 0.06), v3(WIN.w + 0.24, 0.035, 0.19), rail);
+  m.box(v3(WIN.x, mid, WALL - 0.04), v3(0.032, WIN.y1 - WIN.y0, 0.03), jamb);
+  for (const y of [1.36, 1.78]) m.box(v3(WIN.x, y, WALL - 0.04), v3(WIN.w, 0.028, 0.03), rail);
+  for (const x of [a + 0.004, a - 0.07, b - 0.004, b + 0.07]) w.line(straight(v3(x, WIN.y0, WALL + 0.06), v3(x, WIN.y1 + 0.03, WALL + 0.06), 8), { w: 1.9, p: 0.7, ink: INK.plum, hid: 0 });
+  for (const s of [-1, 1]) w.line(straight(v3(WIN.x + s * 0.017, WIN.y0, WALL - 0.02), v3(WIN.x + s * 0.017, WIN.y1, WALL - 0.02), 8), { w: 1.7, p: 0.8, ink: INK.night, n: 1, hid: 0 });
+  for (const y of [1.346, 1.374, 1.766, 1.794]) w.line(straight(v3(a, y, WALL - 0.02), v3(b, y, WALL - 0.02), 6), { w: 1.6, p: 0.75, ink: INK.night, hid: 0 });
+  w.line(straight(v3(a - 0.12, WIN.y0 - 0.003, WALL + 0.156), v3(b + 0.12, WIN.y0 - 0.003, WALL + 0.156), 7), { w: 2.3, p: 0.9, ink: INK.plum, n: 2, hid: 0 });
+  w.line(straight(v3(a - 0.12, WIN.y0 - 0.038, WALL + 0.156), v3(b + 0.12, WIN.y0 - 0.038, WALL + 0.156), 7), { w: 1.8, p: 0.7, ink: INK.wine, hid: 0 });
+
+  // lace, gathered to each side and tied back
+  const lace = new Mould(), lw = new Wire(23), bend = 'float k = smoothstep(2.2, .95, o.y); o.x += .020*k*sin(t*.55 + o.y*2.4) + .006*k*sin(t*1.3 + o.y*6.); o.z += .014*k*sin(t*.7 + o.x*7.);';
+  const side = s => {
+    const outer = WIN.x + s * 0.55, rows = [], inner = [];
+    for (let j = 0; j <= 26; j++) {
+      const y = lerp(2.28, 0.93, j / 26), tie = Math.exp(-Math.pow((y - 1.27) / 0.16, 2));
+      const below = ramp(1.27, 0.95, y), reach = lerp(lerp(0.37, 0.235, ramp(2.2, 1.3, y)), 0.23, below) * (1 - 0.52 * tie), row = [];
+      for (let k = 0; k <= 22; k++) { const u = k / 22; row.push(v3(outer - s * u * reach, y, WALL + 0.125 + 0.028 * Math.sin(u * 23 + y * 1.3) * (1 - 0.4 * tie))); }
+      rows.push(row); inner.push(row[22]);
+    }
+    lace.loft(rows, { closed: false });
+    for (const u of [4, 9, 14, 18]) lw.line(thread(rows.filter((_, j) => j % 2 === 0).map(r => r[u]), 20), { w: 1.8, p: 0.5, ink: u % 2 ? INK.slate : INK.lilac, hid: 0 });
+    // the edge is a row of small loops
+    for (let j = 0; j < inner.length - 1; j++) for (let h = 0; h < 2; h++) {
+      const p = inner[j].clone().lerp(inner[j + 1], h / 2), q = inner[j].clone().lerp(inner[j + 1], (h + 1) / 2), c = p.clone().lerp(q, 0.5).add(v3(-s * 0.026, 0, 0));
+      lw.line(thread([p, p.clone().lerp(c, 0.8), c, q.clone().lerp(c, 0.8), q], 7), { w: 1.6, p: 0.95, ink: INK.chalk, over: 0, hid: 0 });
+    }
+    const t0 = v3(outer, 1.3, WALL + 0.15), t1 = v3(outer - s * 0.11, 1.262, WALL + 0.185);
+    w.line(thread([t0, t0.clone().lerp(t1, 0.5).add(v3(0, -0.02, 0.02)), t1], 8), { w: 4, p: 0.95, ink: INK.rose, n: 2 });
+    for (let k = 0; k < 9; k++) w.line([t1.clone().add(v3(s * 0.05, -0.02, 0.01)), t1.clone().add(v3(s * 0.05 + (k - 4) * 0.004, -0.11 - 0.008 * (k % 3), 0.012))], { w: 1.7, p: 0.9, ink: k % 2 ? INK.rose : INK.ochre, over: 0 });
+  };
+  side(-1); side(1);
+  return group(m.mesh(stuff({ colour: '#cfc4c9', broad: 0.12 })), w.mesh(), lace.mesh(stuff({ skin: SKIN.lace, bend, rough: 0.02 }), L_AIRY), lw.mesh());
+}
+
+// The frame holds the sheet this is being drawn on.
+function pictureFrame() {
+  const m = new Mould(), p = new Mould(), w = new Wire(24), W = 0.36, H = 0.2025, B = 0.046;
+  const prof = [[0, 0.004], [0.008, 0.014], [0.02, 0.012], [0.03, 0.026], [B, 0.018], [B + 0.004, 0]];
+  m.loft(prof.map(([o, z]) => [v3(-W / 2 - o, -H / 2 - o, z), v3(W / 2 + o, -H / 2 - o, z), v3(W / 2 + o, H / 2 + o, z), v3(-W / 2 - o, H / 2 + o, z)]), { along: false });
+  p.quad(v3(-W / 2, -H / 2, 0.005), v3(W / 2, -H / 2, 0.005), v3(W / 2, H / 2, 0.005), v3(-W / 2, H / 2, 0.005));
+  const rect = (o, z, opt) => {
+    const c = [v3(-W / 2 - o, -H / 2 - o, z), v3(W / 2 + o, -H / 2 - o, z), v3(W / 2 + o, H / 2 + o, z), v3(-W / 2 - o, H / 2 + o, z)];
+    for (let k = 0; k < 4; k++) w.line(straight(c[k], c[(k + 1) % 4], 6), opt);
+  };
+  rect(0, 0.008, { w: 2, p: 0.9, ink: INK.umber, n: 1 }); rect(0.014, 0.016, { w: 1.4, p: 0.7, ink: INK.lemon }); rect(B, 0.02, { w: 2.2, p: 0.9, ink: INK.umber, n: 2 });
+  // carved leaves all the way round, and a shell at each corner
+  const along = (a, b, n, nx, ny) => { for (let k = 0; k < n; k++) {
+    const c = a.clone().lerp(b, (k + 0.5) / n), t = b.clone().sub(a).normalize(), s = k < n / 2 ? 1 : -1, o = v3(nx, ny, 0);
+    w.line(thread([c.clone().addScaledVector(t, -0.008 * s), c.clone().addScaledVector(o, 0.011).addScaledVector(t, -0.002 * s), c.clone().addScaledVector(t, 0.01 * s).addScaledVector(o, 0.002)], 6), { w: 1.6, p: 0.85, ink: k % 2 ? INK.umber : INK.rust, over: 0 });
+  } };
+  const e = 0.024, x = W / 2 + e, y = H / 2 + e, z = 0.026;
+  along(v3(-x, y - 0.004, z), v3(x, y - 0.004, z), 22, 0, 1); along(v3(-x, -y - 0.006, z), v3(x, -y - 0.006, z), 22, 0, 1);
+  along(v3(-x, -y, z), v3(-x, y, z), 13, -1, 0); along(v3(x, -y, z), v3(x, y, z), 13, 1, 0);
+  for (const sx of [-1, 1]) for (const sy of [-1, 1]) for (let k = 0; k < 6; k++) {
+    const a = Math.atan2(sy, sx) + (k - 2.5) * 0.42, c = v3(sx * (x + 0.002), sy * (y + 0.002), z);
+    w.line([c.clone(), c.clone().add(v3(Math.cos(a) * 0.034, Math.sin(a) * 0.034, 0))], { w: 2.4, p: 0.9, ink: k % 2 ? INK.ochre : INK.umber, over: 0.06 });
+  }
+  const nail = v3(0.012, H / 2 + 0.24, 0);
+  for (const s of [-1, 1]) w.line(straight(v3(s * W * 0.36, H / 2 + B, 0), nail, 5), { w: 1.5, p: 0.8, ink: INK.umber });
+  w.line([nail, nail.clone().add(v3(0.003, 0.006, 0))], { w: 5, p: 1, ink: INK.black, over: 0 });
+  return group(m.mesh(stuff({ skin: SKIN.gilt, sheen: 0.8 })), p.mesh(stuff({ skin: SKIN.picture }), L_AIRY), w.mesh());
+}
+
+// It runs. It has simply decided which way.
+function wallClock() {
+  const m = new Mould(), f = new Mould(), w = new Wire(25), hw = new Wire(26), R = 0.115;
+  const turned = (prof) => prof.map(([r, z]) => Array.from({ length: 36 }, (_, k) => { const a = k / 36 * TAU; return v3(Math.cos(a) * r, Math.sin(a) * r, z); }));
+  m.loft(turned([[R * 0.86, 0.02], [R * 0.9, 0.036], [R * 1.02, 0.034], [R * 1.1, 0.02], [R * 1.12, 0]]), { along: false });
+  f.loft(turned([[0.001, 0.018], [R * 0.88, 0.018]]), { along: false });
+  const circle = (r, z) => Array.from({ length: 33 }, (_, k) => v3(Math.cos(k / 32 * TAU) * r, Math.sin(k / 32 * TAU) * r, z));
+  w.line(circle(R * 1.11, 0.02), { w: 2.3, p: 0.9, ink: INK.black, n: 2 }); w.line(circle(R * 0.87, 0.034), { w: 1.8, p: 0.85, ink: INK.umber, n: 1 }); w.line(circle(R * 0.99, 0.038), { w: 1.4, p: 0.6, ink: INK.orange });
+  for (let k = 0; k < 12; k++) { const a = k / 12 * TAU, d = v3(Math.cos(a), Math.sin(a), 0); w.line([d.clone().multiplyScalar(R * (k % 3 ? 0.7 : 0.62)).setZ(0.022), d.clone().multiplyScalar(R * 0.79).setZ(0.022)], { w: k % 3 ? 1.7 : 2.6, p: 0.95, ink: INK.black, over: 0, bow: 0.3 }); }
+  // a carved crest, because a clock was an occasion
+  for (const s of [-1, 1]) {
+    w.line(thread([v3(0, R * 1.5, 0.02), v3(s * 0.03, R * 1.42, 0.02), v3(s * 0.062, R * 1.18, 0.02), v3(s * 0.088, R * 1.2, 0.02), v3(s * 0.082, R * 1.04, 0.02)], 16), { w: 2.3, p: 0.9, ink: INK.umber, n: 2 });
+    w.line(thread([v3(0, -R * 1.42, 0.02), v3(s * 0.034, -R * 1.3, 0.02), v3(s * 0.06, -R * 1.08, 0.02)], 10), { w: 2.1, p: 0.85, ink: INK.umber, n: 2 });
+  }
+  const hands = hw.mesh(wireMatter({ hold: 5, lay: 0.6 }));
+  const g = group(m.mesh(stuff({ colour: '#6a3a22', sheen: 0.8, broad: 0.05 })), f.mesh(stuff({ colour: '#ece2c6', broad: 0.1 }), L_AIRY), w.mesh(), hands);
+  g.userData.pose = t => {
+    const sec = -Math.floor(t) / 60 * TAU, min = -t / 900 * TAU + 1.1, hr = -t / 10800 * TAU + 2.35;
+    hw.clear();
+    for (const [a, l, width, ink] of [[hr, 0.46, 4, INK.black], [min, 0.72, 2.8, INK.black], [sec, 0.78, 1.4, INK.red]]) {
+      const d = v3(Math.sin(a), Math.cos(a), 0);
+      hw.line([d.clone().multiplyScalar(-R * 0.12).setZ(0.028), d.clone().multiplyScalar(R * l * 0.5).setZ(0.028), d.clone().multiplyScalar(R * l).setZ(0.028)], { w: width, p: 1, ink, over: 0, hid: 0, bow: 0.15 });
+    }
+    hw.recast(hands);
+  };
+  g.userData.pose(0);
+  return g;
+}
+
+/* Outside. The garden is under snow, and the table is out there too, laid, with the lamp
+   lit above it and nothing for the lamp to hang from. */
+function garden() {
+  const sky = new Mould(), snow = new Mould(), w = new Wire(27), die = Dice(60);
+  sky.quad(v3(-16, -0.5, -14), v3(6, -0.5, -14), v3(6, 7, -14), v3(-16, 7, -14));
+  const rows = [];
+  for (let j = 0; j <= 14; j++) { const z = lerp(-1.75, -13.8, j / 14), row = []; for (let k = 0; k <= 20; k++) { const x = lerp(-14, 4, k / 20); row.push(v3(x, 0.46 + 0.05 * wander2(x * 0.7, z * 0.6, 3), z)); } rows.push(row); }
+  snow.loft(rows, { closed: false, along: false });
+  for (let i = 0; i < 9; i++) {                                                  // a few bare trees
+    const x = die.in(-9, -1.6), z = die.in(-12.5, -9.5), h = die.in(1.6, 3.1), base = v3(x, 0.4, z), tip = v3(x + die.mid(0, 0.4), 0.4 + h, z);
+    w.line(thread([base, base.clone().lerp(tip, 0.5).add(v3(die.mid(0, 0.15), 0, 0)), tip], 8), { w: 1.4, ww: u => 0.11 * (1 - u), p: 0.7, ink: INK.night, n: 2, hid: 0 });
+    for (let k = 0; k < 9; k++) { const u = die.in(0.3, 0.95), p = base.clone().lerp(tip, u), s = die.sign(); w.line([p, p.clone().add(v3(s * die.in(0.2, 0.55), die.in(0.15, 0.6), 0))], { w: 1.3, p: 0.6, ink: INK.night, hid: 0 }); }
+  }
+  return group(sky.mesh(stuff({ skin: SKIN.night }), L_AIRY), snow.mesh(stuff({ skin: SKIN.snow, broad: 0.5 }), L_AIRY), w.mesh());
+}
+
+/* ------------------------------------------------------------------------------------
+   THE WALLPAPER
+   Loose pieces (leaves, roses, birds, berries) that rest on the stems printed on the wall.
+   Nearly all of them stay where they were put. A few come unstuck, each in its own time,
+   and drift near where they were pasted, so faint that you may not be sure of them. They
+   never gather. Later each goes back to exactly where it belongs; until then there is a
+   gap in the pattern.
+
+   Positions and velocities live in two small float textures and are stepped on the GPU.
+     home.xyz  its place on the wall      home.w  a number of its own
+     fate.x    1 if it is the kind that leaves      fate.y  how long its whole habit takes
+     fate.z    where in the habit it starts         fate.w  spare
+   ------------------------------------------------------------------------------------ */
+
+const GRID = 44;                                      // 44 x 44 pieces at most
+const LEAF = 0, ROSE = 1, BIRD = 2, BERRY = 3;
+const LAMP_AT = v3(-0.15, 1.385, -0.02);
+
+const stemX = (c, y) => c * 0.3 + 0.062 * Math.sin(y * TAU / 0.42 + c * Math.PI);
+
+function layPieces() {
+  const list = [], die = Dice(123);
+  const add = (x, y, kind, size, angle, hue) => {
+    const inWindow = x > WIN.x - 0.56 && x < WIN.x + 0.56 && y < WIN.y1 + 0.1;
+    if (!inWindow) list.push({ x, y, kind, size, angle, hue });
+  };
+  for (let c = -9; c <= 10; c++) {
+    let side = 1;
+    for (let y = 0.93; y < 2.75; y += 0.051) {
+      side = -side;
+      const x = stemX(c, y), slope = Math.atan2(stemX(c, y + 0.01) - x, 0.01);
+      add(x + side * 0.027, y + 0.012, LEAF, die.in(0.027, 0.036), -slope - side * die.in(0.75, 1.15), die());
+      if (die() < 0.2) add(x - side * die.in(0.03, 0.045), y + die.in(-0.01, 0.02), BERRY, 0.0165, die.in(-0.6, 0.6), die());
+    }
+    for (let n = 0; n < 9; n++) {
+      // roses sit on the outside of every bend of the stem
+      const y = (0.25 + n * 0.5 - c * 0.5 + 10) % 4.5 * 0.42 + 0.84;
+      if (y < 0.92 || y > 2.75) continue;
+      const s = Math.sign(stemX(c, y) - c * 0.3);
+      add(stemX(c, y) + s * 0.034, y, ROSE, die.in(0.029, 0.034), die.in(0, 6), die());
+    }
+    for (let n = 0; n < 5; n++) {
+      const y = 1.06 + n * 0.42 + (c & 1 ? 0.21 : 0);
+      if (y < 2.7) add(c * 0.3 + 0.15 + die.mid(0, 0.012), y, BIRD, 0.05, die.in(-0.16, 0.2), c & 1 ? 0.9 : 0.2);
+    }
+  }
+  return list.slice(0, GRID * GRID);
+}
+
+const pieces = { pos: null, vel: null, n: 0, mats: {}, loose: null, solid: null };
+
+function makePieces() {
+  const list = layPieces(), n = list.length, die = Dice(9);
+  const home = new Float32Array(GRID * GRID * 4), fate = new Float32Array(GRID * GRID * 4);
+  const ref = new Float32Array(n * 2), kind = new Float32Array(n * 4);
+  list.forEach((p, i) => {
+    home.set([p.x, p.y, WALL + 0.004, die()], i * 4);
+    const d = Math.hypot(p.x - 0.1, (p.y - 1.5) * 1.1), near = Math.exp(-d * d * 1.3);
+    const leaves = p.kind !== BERRY && die() < near * (p.kind === BIRD ? 0.75 : 0.36) && p.y > 1.0 && p.y < 1.85 && p.x < 1.7;
+    fate.set([0, die.in(80, 190), die(), die()], i * 4);
+    ref.set([(i % GRID + 0.5) / GRID, (Math.floor(i / GRID) + 0.5) / GRID], i * 2);
+    kind.set([p.kind, p.size, p.angle, p.hue], i * 4);
+  });
+  const tex = a => { const t = new THREE.DataTexture(a, GRID, GRID, THREE.RGBAFormat, FULL); t.needsUpdate = true; return t; };
+  const opt = { type: FULL, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter };
+  pieces.n = n;
+  pieces.pos = [target(GRID, GRID, opt), target(GRID, GRID, opt)];
+  pieces.vel = [target(GRID, GRID, opt), target(GRID, GRID, opt)];
+  const shared = pieces.shared = {
+    tHome: { value: tex(home) }, tFate: { value: tex(fate) }, tPos: { value: null }, tVel: { value: null },
+    uDt: { value: 0 }, uLampAt: { value: LAMP_AT }
+  };
+
+  const HABIT = `
+  in vec2 uv; out vec4 o;
+  uniform sampler2D tHome, tFate, tPos, tVel; uniform float uDt; uniform vec3 uLampAt;
+  // 1 while a piece is meant to be in the air
+  float away(vec4 f){ float h = fract(uTime/f.y + f.z); return f.x*step(.08, h)*step(h, .50); }
+  `;
+  pieces.mats.vel = matter({
+    vs: FLAT_VS, uniforms: shared, fs: HABIT + `
+    void main(){
+      vec4 H = texture(tHome, uv), F = texture(tFate, uv), P = texture(tPos, uv), V = texture(tVel, uv);
+      vec3 p = P.xyz, v = V.xyz, acc;
+      float up = away(F);
+      if(up > .5){
+        // Alone. Each drifts about a spot of its own, a little way out from where it was
+        // pasted, at its own pace, and takes no notice of the others or of the lamp.
+        vec3 k = fract(H.w*vec3(7.13, 31.7, 113.3));
+        vec3 d = p - uLampAt;
+        vec3 spot = H.xyz + vec3((k.x-.5)*1.1, (k.y-.42)*.55, .25 + .75*k.z);
+        vec3 pace = .10 + .13*k.yzx;
+        vec3 want = spot + vec3(.20, .11, .13)*sin(uTime*pace + k*TAU + vec3(0., 1.3, 2.6));
+        acc = (want-p)*.42 - v*1.5;
+        acc += .05*sin(uTime*vec3(.9,1.2,.8)*(.7+k) + k.zxy*40.);
+        acc += normalize(d+1e-4)*smoothstep(.40,.26,length(d*vec3(1.,.8,1.)))*.8;
+      } else {
+        vec3 d = H.xyz - p; float l = length(d);
+        acc = d*(.55 + .5/(l+.25)) - v*1.7;
+        acc.z += smoothstep(.10,.45,length(d.xy))*smoothstep(-1.0,-1.38,p.z)*1.2;
+      }
+      v += acc*uDt;
+      float s = length(v); if(s > .22) v *= .22/s;
+      o = vec4(v, up);
+    }`
+  });
+  pieces.mats.pos = matter({
+    vs: FLAT_VS, uniforms: shared, fs: HABIT + `
+    void main(){
+      vec4 H = texture(tHome, uv), P = texture(tPos, uv), V = texture(tVel, uv);
+      vec3 p = P.xyz + V.xyz*uDt;
+      float off = distance(p, H.xyz);
+      if(V.w < .5 && off < .007) p = H.xyz;                   // and it is wallpaper again
+      o = vec4(p, smoothstep(.004, .16, off));                // how far it has stopped being wallpaper
+    }`
+  });
+  copyMat.uniforms.uFrom.value = shared.tHome.value;
+  const start = matter({ vs: FLAT_VS, uniforms: shared, fs: `in vec2 uv; out vec4 o; uniform sampler2D tHome; void main(){ o = vec4(texture(tHome, uv).xyz, 0.); }` });
+  pieces.pos.forEach(t => pass(start, t));
+  pieces.vel.forEach(t => { renderer.setRenderTarget(t); renderer.clear(); });
+
+  /* -- their bodies: a small square, folded down the middle so it can be a wing ---------- */
+  const g = new THREE.InstancedBufferGeometry();
+  const pos = [], idx = [], XS = [-1, -0.5, 0, 0.5, 1], YS = [-1, 0, 1];
+  for (const y of YS) for (const x of XS) pos.push(x, y, 0);
+  for (let j = 0; j < 2; j++) for (let i = 0; i < 4; i++) { const a = j * 5 + i; idx.push(a, a + 1, a + 5, a + 1, a + 6, a + 5); }
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3)); g.setIndex(idx);
+  g.setAttribute('iRef', new THREE.InstancedBufferAttribute(ref, 2));
+  g.setAttribute('iKind', new THREE.InstancedBufferAttribute(kind, 4));
+  g.instanceCount = n;
+
+  const BODY = `
+  in vec3 position; in vec2 iRef; in vec4 iKind;
+  uniform sampler2D tPos, tVel;
+  flat out vec4 vKind; out vec2 vQ; flat out float vAir;
+  void body(out vec3 w, out vec3 n, out vec3 dir, out float off){
+    vec4 P = textureLod(tPos, iRef, 0.), V = textureLod(tVel, iRef, 0.);
+    off = P.w;
+    float id = iRef.x*97.+iRef.y*1301.;
+    vec2 q = position.xy*1.15;
+    // a draught crosses the wall every so often, and the paper ones feel it
+    float draught = smoothstep(.75, 1., sin(P.x*1.7 - P.y*.6 - uTime*.33))*(1.-off);
+    float an = iKind.z + .13*draught*sin(uTime*3.1 + id);
+    vec2 e = turn(vec2(1.,0.), an), f = vec2(-e.y, e.x);
+    vec3 X = vec3(e, 0.), Y = vec3(f, 0.), N = vec3(0.,0.,1.);
+    vAir = off;
+    bool bird = iKind.x > 1.5 && iKind.x < 2.5;
+    // loose, it turns over slowly but keeps its face more or less toward us
+    float roll = iKind.z + (bird ? .25 : .9)*sin(uTime*.31 + id);
+    vec3 fn = normalize(vec3(.50*sin(uTime*.43 + id*1.7), .42*sin(uTime*.37 + id*2.3), 1.));
+    vec3 fx = normalize(cross(vec3(-sin(roll), cos(roll), 0.), fn)), vd = cross(fn, fx);
+    X = normalize(mix(X, fx, off)); Y = normalize(mix(Y, vd, off)); N = normalize(mix(N, fn, off));
+    float beat = sin(uTime*(bird ? 3.1 : 1.1 + .9*h1(id)) + id)*.75 + .25;
+    float foldBy = off*beat*(bird ? .25 : .6) + draught*.35;
+    float ax = abs(q.x);
+    float size = iKind.y*mix(1., 1.35, off);
+    w = P.xyz + size*(X*q.x*cos(foldBy) + Y*q.y + N*ax*sin(foldBy));
+    n = normalize(N - X*sign(q.x+1e-4)*sin(foldBy)); dir = Y;
+    vKind = iKind; vQ = q;
+  }`;
+  const SHAPE = `
+  flat in vec4 vKind; in vec2 vQ; flat in float vAir;
+  float shape(){
+    if(vKind.x < .5) return leafy(vQ, vec2(.52, 1.));
+    if(vKind.x < 1.5) return rosette(vQ, 5., 1.);
+    if(vKind.x < 2.5) return birdie(vQ*.60)*1.5;
+    return min(length(vQ-vec2(.34,.30))-.40, min(length(vQ-vec2(-.38,.12))-.40, length(vQ-vec2(.06,-.46))-.40));
+  }`;
+  pieces.solid = new THREE.Mesh(g, matter({
+    depth: true, uniforms: Object.assign({}, shared, LIGHT),
+    vs: BODY + STUFF_VS + `
+    void main(){ vec3 w, n, d; float off; body(w, n, d, off); place(w, n, d, 0.); }`,
+    fs: STUFF_FS + ORNAMENT + SHAPE + `
+    void main(){
+      if(vAir > .35) discard;                    // the hand does not go out of its way to draw these
+      float s = shape(); if(s > .02) discard;
+      vec3 N = normalize(vN); if(dot(N, cameraPosition-vP) < 0.) N = -N;
+      cGlow = vec3(0.); cWay = vec3(0.); cBroad = 0.; cSheen = 0.; cCare = 1.;
+      float h = vKind.w;
+      if(vKind.x < .5){
+        cA = h < .34 ? vec3(.62,.68,.34) : h < .7 ? vec3(.40,.60,.42) : vec3(.80,.74,.40);
+        cA *= 1. - .35*smoothstep(.12,.04,abs(vQ.x));
+      } else if(vKind.x < 1.5){
+        cA = h < .45 ? vec3(.90,.56,.54) : h < .75 ? vec3(.94,.84,.70) : vec3(.86,.40,.36);
+        cA = mix(cA, vec3(.90,.66,.22), smoothstep(.34,.24,length(vQ)));
+      } else if(vKind.x < 2.5){
+        cA = h > .5 ? vec3(.93,.87,.76) : vec3(.92,.70,.38);
+        vec2 q = vQ*.60;
+        cA = mix(cA, vec3(.80,.36,.28), smoothstep(.05,-.08,length(q-vec2(.16,-.04))-.15));
+        cA = mix(cA, vec3(.36,.44,.60), smoothstep(.02,-.02,birdWing(q)));
+        if(length(q-vec2(.32,.165)) < .030) cA = vec3(.08);
+      } else cA = vec3(.80,.20,.15);
+      settle(N);
+    }`
+  }));
+  pieces.loose = new THREE.Mesh(g, matter({
+    blend: 'lay', uniforms: shared,
+    vs: BODY + `
+    uniform mat4 viewMatrix, projectionMatrix;
+    flat out vec3 vCol; out float vZ; flat out float vOff, vSeed;
+    // away from the wall a piece keeps a dusty memory of its own colour
+    vec3 homeInk(){
+      float h = iKind.w;
+      vec3 c = iKind.x < .5 ? (h < .5 ? vec3(.86,.90,.66) : vec3(.95,.88,.62))
+             : iKind.x < 1.5 ? (h < .6 ? vec3(.93,.66,.64) : vec3(.95,.88,.78)) : vec3(.93,.88,.80);
+      return mix(c, vec3(.70,.70,.72), .12);
+    }
+    void main(){
+      vec3 w, n, d; float off; body(w, n, d, off);
+      vec3 c3 = textureLod(tPos, iRef, 0.).xyz;
+      vec4 c = projectionMatrix*viewMatrix*vec4(w,1.), m = projectionMatrix*viewMatrix*vec4(c3,1.);
+      float id = iRef.x*97.+iRef.y*1301.;
+      vec3 r = dice(id*8., floor(uTick/15. + h1(id)*5.), 12.);
+      c.xy += (r.xy-.5)*3.4*uPx/uRes*c.w*(1.-off);
+      vCol = textureLod(uWant, m.xy/m.w*.5+.5, 0.).rgb; vCol = mix(vCol, vCol*vCol*(3.-2.*vCol), .5)*1.06;
+      vCol = mix(vCol, homeInk(), smoothstep(.2,.6,off));
+      vZ = c.w; vOff = off; vSeed = r.z + id;
+      gl_Position = c;
+    }`,
+    fs: 'vec3 cA;' + ORNAMENT + SHAPE + `
+    flat in vec3 vCol; in float vZ; flat in float vOff, vSeed; out vec4 o;
+    void main(){
+      vec4 T = texelFetch(uTooth, ivec2(gl_FragCoord.xy), 0);
+      float z = textureLod(uGeo, gl_FragCoord.xy/uRes, 0.).a;
+      if(vZ > z*1.012+.03) discard;
+      float grit = texture(uNoise, gl_FragCoord.xy/uPx*.012 + vSeed).a;
+      float s = shape(), w = fwidth(s);
+      float inside = smoothstep(w*1.2, -w*1.5, s + (grit-.5)*.28);
+      float line = smoothstep(.16,.03, abs(s + .05 + (grit-.5)*.16));
+      float p = mix(.42, .74, vOff);
+      float a = inside*smoothstep(1.-p-.12, 1.-p+.16, T.r)*.8;
+      vec3 col = vCol;
+      float k = line*smoothstep(.45,.75,T.r+(grit-.5)*.6)*mix(.5,.2,vOff);
+      col = mix(col, vCol*.34 + vec3(.03,.02,.07), k/(k+a*(1.-k)+1e-4)); a = max(a, k*.8);
+      a *= T.a*mix(.8, .88 + .10*fract(vSeed*3.7), smoothstep(.05,.5,vOff));   // faint, but there
+      o = vec4(col*a, a);
+    }`
+  }));
+  pieces.solid.frustumCulled = pieces.loose.frustumCulled = false;
+  pieces.solid.layers.set(L_AIRY); pieces.loose.layers.set(L_LOOSE);
+}
+
+function movePieces(dt) {
+  const s = pieces.shared;
+  for (let k = 0; k < 2; k++) {
+    s.uDt.value = dt / 2;
+    s.tPos.value = pieces.pos[0].texture; s.tVel.value = pieces.vel[0].texture;
+    pass(pieces.mats.vel, pieces.vel[1]); pieces.vel.reverse();
+    s.tVel.value = pieces.vel[0].texture;
+    pass(pieces.mats.pos, pieces.pos[1]); pieces.pos.reverse();
+    s.tPos.value = pieces.pos[0].texture;
+  }
+}
+
+/* ------------------------------------------------------------------------------------
+   THE STILL
+   One composition. The camera never moves. What does move, and how slowly, is all here.
+   ------------------------------------------------------------------------------------ */
+
+const still = { scene: null, cam: null, things: {}, raw: null, done: null, edge: null, focus: [] };
+
+function compose() {
+  const scene = still.scene = new THREE.Scene(), T = still.things;
+
+  // the table and what is on it. Built once, then set down twice.
+  const laid = group(
+    tablecloth(),
+    put(teacup(), 0.165, TABLE_Y + 0.002, 0.37, -0.45),
+    put(teapot(), -0.235, TABLE_Y + 0.002, 0.11, -0.22),
+    put(T.jug = jug(), -0.5, TABLE_Y + 0.002, -0.15, 2.5),
+    put(fruitBowl(), 0.255, TABLE_Y + 0.002, -0.1, 0.2),
+    put(plateAndPear(), -0.165, TABLE_Y + 0.002, 0.4, 0.35),
+    put(letterAndGlasses(), 0.455, TABLE_Y + 0.002, 0.205, -0.5),
+    put(sugarBowl(), 0.0, TABLE_Y + 0.002, -0.185, 0.5)
+  );
+  const chair = put(bentwoodChair(), 0.9, 0, -0.52, 0.12);
+  T.lamp = hangingLamp();
+  const setting = group(laid, chair, T.lamp);
+  laid.position.set(LAMP_AT.x, 0, 0);
+  T.lamp.position.copy(LAMP_AT);
+
+  const other = setting.clone(true);
+  LIGHT.uGarden.value.set(-3.55, 0.47, -7.1);
+  other.position.copy(LIGHT.uGarden.value);
+
+  T.sitter = sitter();
+  chair.add(T.sitter);
+
+  T.clock = put(wallClock(), 0.37, 1.67, WALL + 0.01);
+  T.picture = put(pictureFrame(), 1.3, 1.5, WALL + 0.01); T.picture.rotation.z = 0.018;
+  scene.add(walls(), floorAndRug(), windowAndCurtains(), garden(), setting, other, T.clock, T.picture);
+
+  makePieces();
+  scene.add(pieces.solid, pieces.loose);
+
+  // steam: three threads that cannot decide
+  T.steamWire = new Wire(30);
+  T.steam = new THREE.Mesh(new THREE.BufferGeometry(), wireMatter({ hold: 4, lay: 0.3 }));
+  T.steam.frustumCulled = false; T.steam.layers.set(L_WIRE);
+  scene.add(T.steam);
+
+  still.cam = new THREE.PerspectiveCamera(30, 1.6, 0.1, 40);
+  scene.matrixWorldAutoUpdate = true;
+}
+
+function frameUp(aspect) {
+  const c = still.cam;
+  const least = 35 * DEG;                                 // never crop the table, however narrow the sheet
+  const fov = Math.max(29.5 * DEG, 2 * Math.atan(Math.tan(least / 2) / aspect));
+  const tall = clamp((1.25 - aspect) / 0.7);              // on a tall sheet, stand a little left and look up more
+  c.fov = fov / DEG; c.aspect = aspect;
+  c.position.set(lerp(0.27, 0.16, tall), lerp(1.29, 1.36, tall), 2.36);
+  c.lookAt(lerp(0.13, 0.02, tall), lerp(0.955, 1.0, tall), -0.35);
+  c.updateProjectionMatrix(); c.updateMatrixWorld();
+  // the places the eye keeps going back to, and how long it can bear to look
+  const at = (x, y, z, r, w) => { const p = v3(x, y, z).project(c); return { x: p.x * 0.5 + 0.5, y: p.y * 0.5 + 0.5, r, w }; };
+  still.focus = [
+    at(0.02, 0.82, 0.37, 0.10, 3), at(-0.45, 0.86, 0.05, 0.13, 2), at(0.1, 0.86, -0.1, 0.13, 2), at(-0.3, 0.76, 0.4, 0.12, 2),
+    at(-0.15, 1.5, 0, 0.17, 3), at(-0.15, 1.3, 0.1, 0.12, 2), at(0.66, 1.15, WALL, 0.15, 5), at(0.9, 0.75, -0.5, 0.15, 3), at(-1.3, 1.35, WALL, 0.16, 3),
+    at(1.3, 1.5, WALL, 0.10, 2), at(0.37, 1.67, WALL, 0.08, 1), at(-0.15, 0.55, 0.7, 0.24, 2), at(0.85, 1.5, WALL, 0.26, 2), at(-0.6, 1.15, -0.2, 0.15, 2), at(0.35, 0.76, 0.2, 0.12, 2)
+  ];
+  const h = v3(LAMP_AT.x, LAMP_AT.y + 0.08, 0).project(c), e = v3(LAMP_AT.x, LAMP_AT.y + 0.08 + 0.5, 0).project(c);
+  finishMat.uniforms.uHalo.value.set(h.x * 0.5 + 0.5, h.y * 0.5 + 0.5, (e.y - h.y) * 0.5, 1);
+}
+
+/* Everything that changes, as a function of time. Periods are chosen so that nothing ever
+   lines up, and so that nothing happens fast enough to be caught at it. */
+function breathe(t) {
+  const T = still.things;
+  // electricity in an old house
+  const dip = Math.pow(Math.max(0, wander(t * 0.37, 8)), 6) * 0.16;
+  const glow = 1 + 0.025 * wander(t * 2.1, 1) + 0.05 * Math.sin(t * 0.071) - dip;
+  lamp.col.value.set(1.04, 0.79, 0.43).multiplyScalar(glow);
+  finishMat.uniforms.uHalo.value.w = glow;
+  const flame = 1 + 0.10 * wander(t * 2.7, 2) + 0.07 * wander(t * 6.1, 3);
+  fire.col.value.set(2.5, 1.45, 0.86).multiplyScalar(flame);
+  fire.pos.value.set(1.34 + 0.012 * wander(t * 1.9, 4), 0.95 + 0.012 * wander(t * 2.6, 5), 1.5);
+  LIGHT.uWinCol.value.set(0.16, 0.29, 0.62).multiplyScalar(0.9 + 0.08 * Math.sin(t * 0.05));
+  LIGHT.uAmbUp.value.set(0.16, 0.16, 0.29);
+  LIGHT.uAmbDn.value.set(0.15, 0.11, 0.15);
+
+  const sway = 0.011 * Math.sin(t * 0.83) + 0.005 * Math.sin(t * 0.31);
+  T.lamp.rotation.z = sway; T.lamp.rotation.x = 0.008 * Math.sin(t * 0.67 + 1);
+  lamp.pos.value.copy(LAMP_AT).add(v3(sway * -0.1, 0.05, 0));
+
+  T.sitter.userData.pose(t + 10);
+  T.clock.userData.pose(t);
+  // the branch comes into flower and thinks better of it, about every four minutes
+  T.jug.userData.blossom.material.uniforms.uPressK.value = 0.18 + 0.82 * (0.5 - 0.5 * Math.cos(t * TAU / 230 + 2.2));
+
+  const w = T.steamWire.clear(), o = v3(0.015, TABLE_Y + 0.085, 0.37);
+  for (let k = 0; k < 3; k++) {
+    const pts = [], lift = 0.2 + 0.07 * Math.sin(t * 0.23 + k * 2);
+    for (let i = 0; i <= 14; i++) {
+      const u = i / 14, s = t * 0.5 - u * 2.1 + k * 2.3;
+      pts.push(v3(o.x + (k - 1) * 0.014 + u * (0.032 * Math.sin(s) + 0.02 * Math.sin(s * 1.9 + k)) - 0.035 * u * u, o.y + u * lift, o.z + u * 0.02 * Math.cos(s * 1.3)));
+    }
+    w.line(pts, { w: 4.5 - k, ww: u => 0.010 * Math.sin(Math.PI * u), p: 0.34 + 0.1 * Math.sin(t * 0.4 + k), ink: k === 1 ? INK.chalk : INK.lilac, over: 0, hid: 0 });
+  }
+  w.recast(T.steam);
+}
+
+/* -- rendering the model that sits for us ------------------------------------------------- */
+
+function makeViews(w, h) {
+  for (const t of [still.raw, still.done, still.edge]) if (t) t.dispose();
+  const opt = { type: HALF, format: THREE.RGBAFormat, minFilter: THREE.LinearFilter, magFilter: THREE.LinearFilter, depthBuffer: true, stencilBuffer: false };
+  const W = Math.max(2, w >> 1), H = Math.max(2, h >> 1);
+  still.raw = new THREE.WebGLMultipleRenderTargets(W, H, 2, opt);
+  still.done = new THREE.WebGLMultipleRenderTargets(W, H, 2, Object.assign({}, opt, { depthBuffer: false }));
+  still.edge = target(W, H, { minFilter: THREE.LinearMipmapLinearFilter, generateMipmaps: true });
+  finishMat.uniforms.uRawWant.value = still.raw.texture[0];
+  finishMat.uniforms.uRawGeo.value = still.raw.texture[1];
+  U.uWant.value = still.done.texture[0];
+  U.uGeo.value = still.done.texture[1];
+  U.uEdge.value = still.edge.texture;
+}
+
+function lookAtRoom() {
+  const { scene, cam } = still;
+  castShadow(lamp, scene, v3(LAMP_AT.x, 0, 0), v3(0, 0, -1));
+  castShadow(fire, scene, v3(0.7, 0.85, -1.2), v3(0, 1, 0));
+  cam.layers.set(L_SOLID); cam.layers.enable(L_AIRY);
+  renderer.setRenderTarget(still.raw);
+  renderer.clear();
+  renderer.render(scene, cam);
+  pass(finishMat, still.done);
+  pass(edgeMat, still.edge);
+}
+
+function drawLines() {
+  still.cam.layers.set(L_WIRE);
+  renderer.setRenderTarget(sheet.line);
+  renderer.render(still.scene, still.cam);
+}
+function drawLoose() {
+  still.cam.layers.set(L_LOOSE);
+  renderer.setRenderTarget(sheet.loose);
+  renderer.render(still.scene, still.cam);
+}
+
+/* -- the first lines -----------------------------------------------------------------------
+   Before any colour, somebody finds where things are: ellipses, verticals, the fall of the
+   cloth. They stay visible for as long as the paper shows through.
+   ------------------------------------------------------------------------------------------ */
+
+function findThePlaces() {
+  const c = still.cam, on = p => { const q = p.clone().project(c); return [q.x * 0.5 + 0.5, q.y * 0.5 + 0.5]; };
+  const X = LAMP_AT.x;
+  const ellipse = (r, y, x, z, a0, turns) => loopXZ(r, y, 30, x, z, a0, a0 + TAU * turns).map(on);
+  gesture(ellipse(TABLE_R, TABLE_Y, X, 0, 2.2, 1.35), { take: 0.55, w: 3, p: 0.55, ink: INK.slate, shake: 3 });
+  gesture(ellipse(TABLE_R * 1.02, TABLE_Y + 0.004, X + 0.006, 0, 5, 1.2), { wait: 0.2, take: 0.5, w: 2.4, p: 0.45, ink: INK.wine, shake: 3 });
+  gesture(ellipse(0.72, 0.33, X, 0, 2.9, 0.7), { wait: 0.45, take: 0.4, w: 2.4, p: 0.4, ink: INK.slate, shake: 4 });
+  gesture(ellipse(SHADE_R, LAMP_AT.y, X, 0, 1, 1.3), { wait: 0.35, take: 0.35, w: 2.6, p: 0.5, ink: INK.rust, shake: 3 });
+  gesture([on(v3(X, 2.4, 0)), on(v3(X, 0.3, 0))], { wait: 0.15, take: 0.4, w: 1.8, p: 0.35, ink: INK.rust });
+  gesture([on(v3(-2.6, 0.86, WALL)), on(v3(2.6, 0.86, WALL))], { wait: 0.05, take: 0.45, w: 2, p: 0.4, ink: INK.umber });
+  for (const s of [-1, 1]) gesture([on(v3(WIN.x + s * WIN.w / 2, 2.3, WALL)), on(v3(WIN.x + s * WIN.w / 2, 0.8, WALL))], { wait: 0.3 + s * 0.06, take: 0.3, w: 2, p: 0.4, ink: INK.night });
+  gesture([v3(1.1, 0, -0.33), v3(1.13, 0.8, -0.35), v3(1.17, 0.97, -0.54), v3(1.11, 0.8, -0.7), v3(1.05, 0.1, -0.72)].map(on), { wait: 0.5, take: 0.45, w: 2.8, p: 0.5, ink: INK.black, shake: 3 });
+  for (const [x, z, r, h] of [[0.015, 0.37, 0.058, 0.09], [-0.45, 0.07, 0.1, 0.15], [0.105, -0.1, 0.143, 0.09], [-0.315, 0.4, 0.118, 0.015]])
+    gesture(ellipse(r, TABLE_Y + h, x, z, Math.random() * 6, 1.4), { wait: 0.6 + Math.random() * 0.4, take: 0.25, w: 2, p: 0.5, ink: INK.night, shake: 2 });
+  for (let k = 0; k < 14; k++) {                       // loose hatching, to kill the white
+    const x = Math.random(), y = Math.random(), l = 0.08 + Math.random() * 0.16;
+    gesture([[x, y], [x - l * 0.45, y - l]], { wait: 0.2 + Math.random() * 0.8, take: 0.16, w: 14 + Math.random() * 16, p: 0.32, ink: [INK.slate, INK.plum, INK.rust, INK.sea][k % 4], shake: 1, taper: 0.2 });
+  }
+}
+
+/* ------------------------------------------------------------------------------------
+   THE LOOP
+   The model is looked at twelve times a second, like drawn animation shot on twos. While
+   the picture is being found (the first ten seconds or so) strokes land on every frame the
+   screen can show. After that the hand only works on the beat, going back over things, and
+   the sheet is left alone in between.
+   ------------------------------------------------------------------------------------ */
+
+const BEAT = 1 / 12, OPENING = 11;
+const clock = { t: 0, beat: 0, last: 0, slow: 0, seen: 0, budget: 2.1e6 };
+
+function fitSheet() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  let w = Math.max(1, innerWidth) * dpr, h = Math.max(1, innerHeight) * dpr;
+  const k = Math.min(1, Math.sqrt(clock.budget / (w * h)));
+  w = Math.round(w * k); h = Math.round(h * k);
+  if (w === sheet.w && h === sheet.h) return;
+  renderer.setSize(w, h, false);
+  laySheet(w, h, dpr * k);
+  makeViews(w, h);
+  frameUp(w / h);
+}
+
+// How many strokes of each kind a second, as the drawing goes from nothing to finished.
+function appetite(t) {
+  const start = 1 - ramp(6.5, OPENING, t);
+  return {
+    broad:   60 + 640 * ramp(0.35, 1.0, t) * (1 - ramp(3.2, 5.5, t)),
+    contour: 90 + 560 * ramp(0.6, 1.6, t) * start,
+    hatch:   620 + 5200 * ramp(1.2, 2.6, t) * start,
+    dab:     900 + 7400 * ramp(2.2, 4.0, t) * start,
+    rub:     30
+  };
+}
+
+// The eye rests on one thing, then jumps to another.
+const gaze = { until: 0, x: 0.5, y: 0.5, r: 0.25 };
+function moveEye(t) {
+  if (t > gaze.until) {
+    const total = still.focus.reduce((s, f) => s + f.w, 0);
+    let pick = Math.random() * total, f = still.focus[0];
+    for (const c of still.focus) { pick -= c.w; if (pick <= 0) { f = c; break; } }
+    gaze.x = f.x; gaze.y = f.y; gaze.r = f.r * (t < OPENING ? 1.5 : 1);
+    gaze.until = t + (t < OPENING ? 0.35 + Math.random() * 0.4 : 1.6 + Math.random() * 2.6);
+  }
+  eye.lerp(v3(gaze.x, gaze.y, gaze.r), 0.5);
+}
+
+function hatchSheet(dt) {
+  const n = appetite(clock.t);
+  for (const kind of ['rub', 'broad', 'hatch', 'contour', 'dab']) draw(kind, n[kind], dt);
+  squint();
+}
+
+function beat() {
+  U.uTick.value++;
+  U.uTime.value = clock.t;
+  movePieces(Math.min(BEAT, 0.1));
+  breathe(clock.t);
+  lookAtRoom();
+  // lines arrive a little after the first blocks of colour
+  fadeLayer(sheet.line, 0.15);
+  if (clock.t > 1.4) drawLines();
+  stain(sheet.loose, 0.035);
+  fadeLayer(sheet.loose, 0.42);
+  if (clock.t > 2.6) drawLoose();
+  if (clock.t > OPENING && Math.random() < 0.025) {
+    const a = Math.random() * 3 - 1.5;
+    finger(0.1 + Math.random() * 0.8, 0.15 + Math.random() * 0.75, a, 0.05 + Math.random() * 0.06);
+  }
+  // the sheet is on a copy stand that is not quite solid, under a bulb that is not quite steady
+  if (!calm) {
+    lookMat.uniforms.uShake.value.set(wander(U.uTick.value * 0.9, 5), wander(U.uTick.value * 0.9, 6)).multiplyScalar(0.35 * U.uPx.value);
+    lookMat.uniforms.uFlick.value = 1 + 0.004 * wander(U.uTick.value * 0.8, 7);
+  }
+}
+
+function show() {
+  const u = lookMat.uniforms;
+  u.uGround.value = sheet.ground.texture; u.uLine.value = sheet.line.texture; u.uLoose.value = sheet.loose.texture;
+  pass(lookMat, null);
+}
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  const gap = (now - clock.last) / 1000;
+  clock.last = now;
+  if (gap > 0) advance(Math.min(gap, 0.1), gap < 0.3);
+}
+
+function advance(dt, fair) {
+  clock.t += dt; clock.beat += dt;
+  const onBeat = clock.beat >= BEAT, opening = clock.t < OPENING;
+  let changed = false;
+
+  if (onBeat) { clock.beat %= BEAT; beat(); changed = true; }
+  if (opening) { moveHand(dt); changed = true; }
+  if (rubbers.length) { moveRubbers(dt); changed = true; }
+  if (opening || onBeat) { moveEye(clock.t); hatchSheet(opening ? dt : BEAT); }
+  if (changed) show();
+
+  // If the machine is struggling while the picture is being found, use a smaller sheet.
+  if (opening && fair && clock.t > 1.5) {
+    clock.seen++; clock.slow += dt;
+    if (clock.seen === 50) {
+      if (clock.slow / 50 > 0.045 && clock.budget > 6e5) { clock.budget *= 0.55; fitSheet(); }
+      clock.seen = clock.slow = 0;
+    }
+  }
+}
+
+/* ------------------------------------------------------------------------------------
+   BEGIN
+   ------------------------------------------------------------------------------------ */
+
+bakeNoise();
+compose();
+fitSheet();
+for (let i = 0; i < 260; i++) { U.uTime.value = i * BEAT - 260 * BEAT; movePieces(BEAT); }   // some are already up
+breathe(0);
+lookAtRoom();
+squint();
+findThePlaces();
+
+let settleSoon = 0;
+addEventListener('resize', () => { clearTimeout(settleSoon); settleSoon = setTimeout(fitSheet, 160); });
+document.addEventListener('visibilitychange', () => { clock.last = performance.now(); });
+requestAnimationFrame(now => { clock.last = now; requestAnimationFrame(frame); });
+
+})();
+</script>
+</body>
+</html>
