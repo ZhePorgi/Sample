@@ -15,9 +15,6 @@ canvas{position:fixed;inset:0;width:100%;height:100%;display:block;outline:none}
 <canvas id="loading"></canvas>
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.1/build/three.module.min.js';
-// ============================================================================
-//  CORE - maths, seeded randomness, noise shared bit-for-bit with the GPU
-// ============================================================================
 const V3 = THREE.Vector3,
   V4 = THREE.Vector4,
   M4 = THREE.Matrix4,
@@ -59,7 +56,6 @@ function rng(seed) {
   return f;
 }
 
-// One 256x256 lattice. The JS noise and the GLSL noise read the same numbers.
 const NOISE = new Float32Array(65536);
 {
   const r = rng(90210);
@@ -130,7 +126,6 @@ function ridge2(x, y, o = 4) {
   return s / n;
 }
 
-// matrix helpers -------------------------------------------------------------
 const _e = new THREE.Euler(),
   _q = new Q4(),
   _s = v3(),
@@ -151,9 +146,6 @@ function segDist(px, pz, ax, az, bx, bz) {
   return [Math.hypot(px - ax - dx * t, pz - az - dz * t), t];
 }
 
-// ============================================================================
-//  MODELLING KIT - every shape in the piece comes out of these functions
-// ============================================================================
 const G = {};
 function mk(pos, idx) {
   const g = new THREE.BufferGeometry();
@@ -171,7 +163,6 @@ function mk(pos, idx) {
 G.box = (w, h, d, b = 0.05) => {
   b = Math.min(b, w * 0.3, h * 0.3, d * 0.3);
   if (b < 0.004) return new THREE.BoxGeometry(w, h, d);
-  // chamfered box: 24 face corners, 6 faces + 12 bevels + 8 corners
   const x = w / 2,
     y = h / 2,
     z = d / 2,
@@ -188,7 +179,6 @@ G.box = (w, h, d, b = 0.05) => {
   q(Z(1, -1, -1), Z(1, 1, -1), Z(1, 1, 1), Z(1, -1, 1));
   q(Z(-1, 1, -1), Z(-1, -1, -1), Z(-1, -1, 1), Z(-1, 1, 1));
   const orient = (pts) => {
-    // make winding face outward
     const [a, b2, c] = pts,
       n = v3(b2[0] - a[0], b2[1] - a[1], b2[2] - a[2]).cross(
         v3(c[0] - a[0], c[1] - a[1], c[2] - a[2]),
@@ -211,7 +201,6 @@ G.sph = (r, a = 28, b = 18) => new THREE.SphereGeometry(r, a, b);
 G.torus = (R, r, a = 12, b = 40) => new THREE.TorusGeometry(R, r, a, b);
 G.disc = (r, seg = 40) => new THREE.CircleGeometry(r, seg).rotateX(-PI / 2);
 
-// surface of revolution with displacement; seam is welded so shading is continuous
 G.rev = (profile, nT = 24, nA = 32, disp) => {
   const pos = new Float32Array((nT + 1) * nA * 3),
     idx = [];
@@ -236,7 +225,6 @@ G.rev = (profile, nT = 24, nA = 32, disp) => {
   }
   return mk(pos, idx);
 };
-// polyline profile -> function for G.rev, smoothed
 G.prof = (pts) => {
   const c = new THREE.CatmullRomCurve3(
     pts.map((p) => v3(Math.max(p[0], 0), p[1], 0)),
@@ -257,7 +245,6 @@ G.profL = (pts) => (t) => {
   ];
 };
 
-// swept tube with parallel-transported frames
 G.tube = (pts, rad, seg = 40, ra = 10, closed = false, disp) => {
   const c = pts.getPoint
     ? pts
@@ -311,7 +298,6 @@ G.tube = (pts, rad, seg = 40, ra = 10, closed = false, disp) => {
   }
   if (!closed)
     for (const e of [0, 1]) {
-      // rounded ends, so that nothing carved turns out to be a pipe
       const r = rf(e);
       if (r < 0.02) continue;
       c.getPoint(e, pt);
@@ -328,7 +314,6 @@ G.tube = (pts, rad, seg = 40, ra = 10, closed = false, disp) => {
     }
   return mk(pos, idx);
 };
-// curved slab between two radii: plazas, galleries, spiral ramps, arches laid flat
 G.sector = (r0, r1, a0, a1, seg, yTop, thick) => {
   const P = [],
     yf = typeof yTop === 'function' ? yTop : () => yTop,
@@ -359,7 +344,6 @@ G.sector = (r0, r1, a0, a1, seg, yTop, thick) => {
   }
   return mk(P);
 };
-// extruded arch: rectangular opening w, springing height h, band thickness b, depth d
 G.arch = (w, h, b, d, pointed = 0) => {
   const s = new THREE.Shape(),
     r = w / 2,
@@ -391,7 +375,6 @@ G.arch = (w, h, b, d, pointed = 0) => {
     curveSegments: 1,
   }).translate(0, 0, -d / 2 + 0.04);
 };
-// subdivided quad p + u*U + v*V, facing U x V
 G.panel = (p, U, V, nu, nv) => {
   const pos = [],
     idx = [];
@@ -412,7 +395,6 @@ G.panel = (p, U, V, nu, nv) => {
     }
   return mk(pos, idx);
 };
-// lumpy boulder
 G.rock = (r, seed, amp = 0.35, n = 22, sq = 0.8) =>
   G.rev(
     (t) => [Math.sin(t * PI) * r, Math.cos(t * PI) * -r * sq],
@@ -452,7 +434,6 @@ G.crystal = (r, h, tip = 0.35) =>
       return P;
     })(),
   );
-// tapered limb segment, unit length along +Y so IK can place it
 G.limb = (r0, r1, bulge = 0.15) =>
   G.rev(
     (t) => {
@@ -473,10 +454,6 @@ G.limb = (r0, r1, bulge = 0.15) =>
     10,
   );
 
-// ---------------------------------------------------------------------------
-//  Implicit-surface modeller: signed distance fields -> naive surface nets.
-//  Used for anything that should feel grown or carved instead of assembled.
-// ---------------------------------------------------------------------------
 const S = {
   len: (x, y, z) => Math.sqrt(x * x + y * y + z * z),
   sph: (x, y, z, r) => Math.sqrt(x * x + y * y + z * z) - r,
@@ -641,7 +618,6 @@ G.sdf = (f, mn, mx, cell) => {
   g.setIndex(idx);
   return g;
 };
-// vertex-clustering simplifier: same silhouette and colour from a distance, a fraction of the triangles
 function decimate(g, cell) {
   const p = g.attributes.position,
     n = g.attributes.normal,
@@ -741,7 +717,6 @@ const triCount = (g) =>
 const memo = {},
   once = (k, f) => memo[k] || (memo[k] = f());
 
-// paint per-vertex colour; col is a hex, Color, or fn(pos,normal)->Color
 function tint(g, col = 0xffffff) {
   const p = g.attributes.position,
     n = g.attributes.normal,
@@ -761,7 +736,6 @@ function tint(g, col = 0xffffff) {
   g.setAttribute('aC', new THREE.BufferAttribute(a, 3));
   return g;
 }
-// merge [{g, m, c}] into one geometry
 function merge(parts) {
   let nv = 0,
     ni = 0;
@@ -828,9 +802,6 @@ function merge(parts) {
   return g;
 }
 
-// ============================================================================
-//  SPACE - triangle soup collision, heightfields, layered navigation
-// ============================================================================
 class Solid {
   constructor(cell = 3) {
     this.cell = cell;
@@ -907,7 +878,6 @@ class Solid {
     }
     for (const [k, l] of this.map) this.map.set(k, Uint32Array.from(l));
   }
-  // highest walkable surface at or below yTop
   ground(x, z, yTop, minN = 0.55) {
     const l = this.map.get(
       this.key(Math.floor(x / this.cell), Math.floor(z / this.cell)),
@@ -938,7 +908,6 @@ class Solid {
     }
     return best;
   }
-  // push a sphere out horizontally; returns total displacement
   push(c, r, skip) {
     const C = this.cell,
       T = this.T,
@@ -978,7 +947,6 @@ class Solid {
       }
     return moved;
   }
-  // push a small sphere clear in all three directions (used for the eye itself)
   nudge(c, r, skip) {
     const C = this.cell,
       T = this.T,
@@ -1015,7 +983,6 @@ class Solid {
       }
     return moved;
   }
-  // first hit distance along a ray, or Infinity
   ray(o, d, max) {
     const C = this.cell,
       T = this.T,
@@ -1209,7 +1176,6 @@ class Terrain {
     return tint(g, col);
   }
 }
-// a rough shell of a shape, for keeping the eye out of it: welded to a coarse lattice
 function shellOf(g, cell) {
   const p = g.attributes.position,
     n = g.index ? g.index.count : p.count,
@@ -1256,7 +1222,6 @@ function shellOf(g, cell) {
   o.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
   return o;
 }
-// height-sculpting helpers used inside terrain functions
 const flat = (h, x, z, cx, cz, r, target, soft = 5) =>
   lerp(target, h, smooth(r, r + soft, Math.hypot(x - cx, z - cz)));
 const flatPath = (h, x, z, pts, w, soft = 4) => {
@@ -1268,7 +1233,6 @@ const flatPath = (h, x, z, pts, w, soft = 4) => {
   return h;
 };
 
-// Layered nav graph: several walkable floors may share one column.
 class Nav {
   constructor(world, x0, z0, x1, z1, top = 80) {
     this.x0 = x0;
@@ -1320,7 +1284,6 @@ class Nav {
     this.prev = new Int32Array(Y.length);
     this.queue = new Int32Array(Y.length);
     this.world = world;
-    // thin walls can stand between two floors that are both fine to stand on
     this.wall = new Uint8Array(Y.length);
     const q = v3(),
       e = v3();
@@ -1378,7 +1341,6 @@ class Nav {
       this.z0 + Math.floor(c / this.w) + 0.5,
     );
   }
-  // breadth-first flood from node s; stops early at goal
   flood(s, goal = -1, lim = 32000, step = 0.75) {
     this.dist.fill(-1);
     if (s < 0) return false;
@@ -1414,7 +1376,6 @@ class Nav {
     return goal < 0;
   }
   path(from, to) {
-    // list of points from -> to
     const a = this.node(from),
       b = this.node(to);
     if (a < 0 || b < 0) return null;
@@ -1431,10 +1392,6 @@ class Nav {
 Nav.DX = [1, -1, 0, 0, 1, 1, -1, -1];
 Nav.DZ = [0, 0, 1, -1, 1, -1, 1, -1];
 
-// ============================================================================
-//  MATERIALS - one lighting model, many surfaces. Everything reflective
-//  evaluates the procedural sky analytically, the way a Bryce ray would.
-// ============================================================================
 const K = {
   STONE: 0,
   MARBLE: 1,
@@ -1463,7 +1420,7 @@ const K = {
   FLAT: 29,
 };
 
-const GL_NOISE = /* glsl */ `
+const GL_NOISE = `
 uniform sampler2D uNoise;
 float n3(vec3 x){ vec3 i=floor(x), f=fract(x); f=f*f*(3.-2.*f); vec2 uv=(i.xy+vec2(37.,17.)*i.z)+f.xy; vec2 rg=texture2D(uNoise,(uv+.5)/256.).yx; return mix(rg.x,rg.y,f.z); }
 float n2(vec2 x){ vec2 i=floor(x), f=fract(x); f=f*f*(3.-2.*f); return texture2D(uNoise,(i+f+.5)/256.).y; }
@@ -1473,7 +1430,7 @@ float fbmf(vec2 p){ return n2(p)*.53+n2(p*2.03+11.7)*.27+n2(p*4.1+5.3)*.13+n2(p*
 vec4 h42(vec2 p){ vec4 q=fract(vec4(p.xyxy)*vec4(.1031,.1030,.0973,.1099)); q+=dot(q,q.wzxy+33.33); return fract((q.xxyz+q.yzzw)*q.zywx); }
 `;
 
-const VERT = /* glsl */ `
+const VERT = `
 attribute vec3 aC;
 varying vec3 vW, vN, vP, vC, vO; varying float vZ;
 uniform float uT, uBoil, uPar; uniform vec4 uLag, uBend;
@@ -1489,10 +1446,9 @@ void main(){
 #elif KIND==22
   vW=position; vW.y+=uLag.y; vW.xz+=cameraPosition.xz*uPar; vN=normal; vec4 mv=viewMatrix*vec4(vW,1.); vZ=-mv.z; gl_Position=projectionMatrix*mv;
 #else
-  // hand-drawn "boil": the surface is re-traced eight times a second
   if(uBoil>0.){ float k=floor(uT*8.);
 #if KIND==7
-    float still=smoothstep(.015,.13,abs(p.x)); // the middle line holds; only the outline is redrawn
+    float still=smoothstep(.015,.13,abs(p.x));
 #else
     float still=1.;
 #endif
@@ -1519,7 +1475,7 @@ void main(){
 #endif
 }`;
 
-const GL_SKY = /* glsl */ `
+const GL_SKY = `
 uniform float uT, uStars, uShOn, uEnc;
 uniform vec3 uSun, uSunCol, uZen, uMid, uHor, uNad, uAmbA, uAmbB, uShTint, uCloudCol, uCloudSh, uPlanetA, uPlanetB, uHaze;
 uniform vec4 uFog, uCloud, uPlanet, uRing, uGaze;
@@ -1533,7 +1489,7 @@ vec4 planet(vec3 d){
   vec4 o=vec4(0.); float q=1.-b*b, t=1e3;
   if(b>0.&&q<r*r){
     t=b-sqrt(r*r-q); vec3 n=(d*t-uPlanet.xyz)/r; float aa=smoothstep(r*r,r*r*.985,q);
-    if(uSky==6){ // the moon is an eye
+    if(uSky==6){
       vec3 g=uGaze.xyz; float a=acos(clamp(dot(n,g),-1.,1.)); vec3 e1=normalize(cross(g,vec3(0.,1.,.01))), e2=cross(g,e1);
       float th=atan(dot(n,e1),dot(n,e2)); float ray=n2(vec2(th*9.,a*3.)), ray2=n2(vec2(th*26.,a*7.+4.));
       vec3 scl=mix(vec3(.93,.84,.76),vec3(.75,.33,.30),smoothstep(.45,.9,1.-abs(2.*fbm(n*4.)-1.)*3.)*.75*smoothstep(.35,1.1,a));
@@ -1558,7 +1514,7 @@ vec3 sky(vec3 d){
   if(uStars>0.&&d.y>0.){ vec3 q=d*90.; vec3 id=floor(q); vec4 h=h42(id.xy+id.z*17.3); vec3 f=fract(q)-.5-(h.xyz-.5)*.6; c+=smoothstep(.09,.0,length(f))*step(.86,h.w)*uStars*(.5+.5*sin(uT*2.+h.x*40.)); }
   float sd=dot(d,uSun); c+=uSunCol*(smoothstep(.9990,.9996,sd)*4.+smoothstep(.985,.9995,sd)*.35)*(1.-uEnc);
   vec4 p=planet(d); c=mix(c,p.rgb,p.a); vec3 pc=c;
-  if(uCloud.x>0.&&d.y>.015){ // two sliding cloud panes, painted
+  if(uCloud.x>0.&&d.y>.015){
     for(int i=0;i<2;i++){ float hh=1.+float(i)*.9; vec2 u=d.xz/(d.y+.09)*uCloud.y*hh+vec2(uT*uCloud.z*hh,float(i)*9.);
       float w=n2(u*.6+3.); float a=fbmf(u*vec2(1.,2.3)+w*1.6); float cov=smoothstep(1.-uCloud.x,1.-uCloud.x+uCloud.w,a);
       float lit=smoothstep(-.1,.25,a-fbmf((u+uSun.xz*.22)*vec2(1.,2.3)+w*1.6)+.06);
@@ -1567,18 +1523,18 @@ vec3 sky(vec3 d){
   return mix(c,pc,p.a*.62);
 }`;
 
-const GL_VOID = /* glsl */ `// the dark inside a living thing: far lights, a little drifting colour, no walls
+const GL_VOID = `
 vec3 theVoid(vec3 d){
   vec3 c=vec3(.002,.0,.007); float n=fbm3(d*2.3+vec3(0.,uT*.012,0.)); c+=mix(vec3(.035,.0,.075),vec3(.0,.04,.06),n3(d*1.7+4.))*smoothstep(.50,.80,n);
   for(int i=0;i<2;i++){ float s=46.+float(i)*47.; vec3 q=d*s, id=floor(q), f=fract(q)-.5; vec4 h=h42(id.xy+id.z*17.3+float(i)*31.); f-=(h.xyz-.5)*.6; c+=smoothstep(.085,.0,length(f))*step(.90,h.w)*(.45+.55*sin(uT*1.7+h.x*40.))*mix(vec3(1.,.8,.6),vec3(.6,.8,1.),h.y)*(i==0?1.1:.5); }
   return c; }`;
-const FRAG = /* glsl */ `
+const FRAG = `
 varying vec3 vW, vN, vP, vC, vO; varying float vZ;
 ${GL_NOISE}
 ${GL_SKY}
 uniform vec4 uPL[4]; uniform vec3 uPC[4];
 uniform highp sampler2D uSh; uniform mat4 uShM;
-uniform vec3 uB, uTop; uniform vec4 uQ;       // per-material: second colour, parameters
+uniform vec3 uB, uTop; uniform vec4 uQ;
 #ifdef FADE
 uniform vec4 uFade; uniform float uFadeA;
 #endif
@@ -1598,28 +1554,22 @@ vec3 fogIt(vec3 c, vec3 w){
   float a=uFog.w*(1.-exp(-pow(L*uFog.x,1.35)*mix(.55,1.,hf))); vec3 fc=uEnc>.5?uHaze:skyBase(normalize(vec3(d.x,max(d.y,0.)*.6+.03,d.z))); return mix(c,fc,a);
 }
 vec3 hsvRot(vec3 c, float a){ const vec3 k=vec3(.57735); float cs=cos(a); return c*cs+cross(k,c)*sin(a)+k*dot(k,c)*(1.-cs); }
-// broken colour: neighbouring dabs of slightly different hue, after Monet
 vec3 broken(vec3 c, vec3 p, float s, float amt){ vec3 q=p*s; float a=n3(q*vec3(1.,2.6,1.)), b=n3(q*vec3(2.1,1.,2.1)+31.); return max(hsvRot(c,(a-.5)*amt*1.6)*(1.+(b-.5)*amt),0.); }
 vec3 goldCol(vec3 p, vec3 N, vec3 V, out float refl){
   float w=fbm(p*5.), sc=1.-abs(2.*n3(p*vec3(40.,3.,14.))-1.); float pat=smoothstep(.42,.66,w);
   vec3 c=mix(vec3(1.,.62,.17),vec3(.30,.17,.07),pat*.85); c=mix(c,vec3(.13,.30,.24),smoothstep(.62,.8,fbm(p*3.+7.))*.55); c*=.75+.5*smoothstep(.75,1.,sc)*(1.-pat); refl=.75*(1.-pat*.8); return c;
 }
 float checkAA(vec2 p){ vec2 w=fwidth(p)+1e-3; vec2 i=2.*(abs(fract((p-.5*w)*.5)-.5)-abs(fract((p+.5*w)*.5)-.5))/w; return .5-.5*i.x*i.y; }
-// the same squares through breath on a window: wide soft edges, hardly any contrast
 float checkFog(vec2 p){ vec2 w=fwidth(p)+.95; vec2 i=2.*(abs(fract((p-.5*w)*.5)-.5)-abs(fract((p+.5*w)*.5)-.5))/w; return .5-.5*i.x*i.y*.5; }
 float triU(vec3 n, vec3 p, out vec2 uv){ vec3 a=abs(n); if(a.y>a.x&&a.y>a.z) uv=p.xz; else if(a.x>a.z) uv=p.zy; else uv=p.xy; return 1.; }
 
-// how breathed-upon a metal is: silver most, brass and gold a little
 float gHz=0.;
-// The surroundings themselves, photographed from close by into the six sides of a box.
-// Each picture keeps its distances, so a reflection is traced to where things really are.
 uniform samplerCube uCubeA, uCubeB; uniform vec4 uCubeP, uCubeQ;
 #if KIND==3||KIND==4||KIND==5
 #define TRACE 4
 #else
 #define TRACE 1
 #endif
-// a blade of grass has light on it whichever side you see; anything else has a back
 #if KIND==10&&SWAY==1
 #define FACE 1.
 #else
@@ -1629,7 +1579,6 @@ vec3 seen(samplerCube s, vec3 P, vec3 R, float l){ vec3 o=vW-P; float t=9.;
   for(int i=0;i<TRACE;i++){ vec3 d=o+R*t, a=abs(d); float L=max(length(d),1e-3), far=textureCubeLodEXT(s,d,0.).a*L/max(max(a.x,max(a.y,a.z)),1e-3); t=clamp(t+(far-L)*.9,.35,3000.); }
   return min(textureCubeLodEXT(s,o+R*t,l).rgb,vec3(14.)); }
 vec3 around(vec3 R, float l){ vec3 c=seen(uCubeA,uCubeP.xyz,R,l); if(uCubeQ.w>.001) c=mix(c,seen(uCubeB,uCubeQ.xyz,R,l),uCubeQ.w); return c; }
-// what a mirror sees indoors: a chequered floor, a painted vault, hot lamps
 vec3 envIn(vec3 R){ vec3 up=mix(uHor*.8,uZen*1.4,smoothstep(-.05,.8,R.y)); float rb=smoothstep(.86,.97,abs(sin(atan(R.z,R.x)*6.)))*smoothstep(.7,.1,R.y); up=mix(up*(.55+.7*fbm3(R*3.)),uMid*1.5,rb*.7);
   if(R.y<-.01){ vec2 q=(vW.xz+R.xz/max(-R.y,.04)*max(vW.y,.6))*.62; float w=smoothstep(.02,.22,-R.y);
 #if KIND==4
@@ -1654,7 +1603,7 @@ void main(){
   float sw=n3(vec3(sd.xy*7.,uT*.2)); vec3 pv=uEnc>.5?mix(uHaze,uMid,sw):sky(normalize(sd+(sw-.5)*.12)); pv*=.75+.6*n3(sd*vec3(22.,60.,22.)+floor(uT*6.));
   gl_FragColor=vec4(mix(pv,tx.rgb,uLive),mix(vZ+25.,tx.a,uLive)); return;
 #elif KIND==22||KIND==29
-  { // multiplane cel: a painted silhouette on its own pane of glass
+  {
     float a=vP.x, y=vP.y; float bo=floor(uT*5.+uQ.w)*.37;
     
 #if KIND==29
@@ -1685,7 +1634,7 @@ void main(){
   { vec2 u=vec2((vC.x+uQ.x)/16.,1.-(1.-vC.y+uQ.y)/5.); vec4 t=texture2D(uTex,u); if(t.a<.5) discard; float gr=n2(gl_FragCoord.xy*.35); vec3 c=t.rgb*(.75+.4*n3(vW*vec3(6.,18.,6.)+floor(uT*8.)))*(uAmbA+uSunCol*.45+uAmbB*.4); c+=uHurt*vec3(.5,.08,.0)*t.r; gl_FragColor=vec4(fogIt(c,vW),vZ); return; }
 #else
 #if KIND==10||KIND==27
-  if(vZ<.62&&n3(vP*31.+vW*17.)>smoothstep(.16,.62,vZ)) discard; // leaves part in front of your face
+  if(vZ<.62&&n3(vP*31.+vW*17.)>smoothstep(.16,.62,vZ)) discard;
 #endif
   vec3 P=vP; float lod=clamp(1.-dist/90.,0.,1.); vec3 alb=vC, em=vec3(0.), rf=vec3(0.); float spec=.1, gl=24., refl=0., wrap=0., alpha=1., ao=1.; vec3 F0=vec3(1.);
 #if KIND==0
@@ -1738,7 +1687,7 @@ void main(){
 #elif KIND==15
   { vec2 q=P.xz*uQ.x; vec2 i=floor(q), f=fract(q)-.5; float d=abs(f.x)+abs(f.y); float r=length(f+vec2(sin(q.y*3.14)*.12,0.)); float m=smoothstep(.02,0.,abs(d-.42)-.05)+smoothstep(.02,.0,abs(r-.17)-.03); alb=mix(alb,uB,clamp(m,0.,1.)); alb=mix(alb,vec3(.85,.42,.10)*.6,smoothstep(.09,.07,r)); alb*=.55+.8*n3(P*vec3(30.)); alb=broken(alb,P,6.,.5); spec=0.; }
 #elif KIND==14
-  { // little oil paintings / stained windows: vC = (u,v,id)
+  {
     vec2 u=vC.xy; float id=floor(vC.z*64.+.5); vec4 h=h42(vec2(id,3.)), h2=h42(vec2(id,9.)); vec2 br=u*vec2(34.,60.); float st=n2(br+n2(u*7.+id)*6.); float y=u.y+(st-.5)*.05;
     vec3 s1=hsvRot(vec3(.95,.45,.2),h.x*6.28), s2=hsvRot(vec3(.12,.25,.6),h.y*6.28); vec3 c=mix(s1,s2,smoothstep(.3,1.,y)); vec2 su=vec2(.2+.6*h.z,.55+.3*h.w); c=mix(c,vec3(1.,.85,.5),smoothstep(.10,.08,length((u-su)*vec2(.7,1.))+(st-.5)*.02));
     for(int k=0;k<4;k++){ float fk=float(k); float px=u.x+uT*.004*(fk+1.)*(h2.x-.5); float r=(.52-fk*.12)+.22*(n2(vec2(px*(3.+fk*2.)+id*7.,fk*5.))-.5)+(h2.y>.5?.10*step(.72,n2(vec2(floor(px*14.)+id,fk))):0.); if(y<r) c=hsvRot(mix(s2*.6,s1*.5,fract(h.x*7.+fk*.37)),fk*.6+h.z)*(.5+.25*fk); }
@@ -1746,10 +1695,9 @@ void main(){
 #elif KIND==25
   { float t=texture2D(uTex,vC.xy).r; float f=fbm(P*2.); alb=uB*(.6+.7*f); float w=smoothstep(.25,.6,t); alb=mix(alb,alb*.22+vec3(.10,.05,.0),w); em=vec3(.9,.5,.15)*w*.25*uGlow; N=bump(N,P,3.,.4*lod); }
 #endif
-  { // the closer you stand, the more brush there is: dry-bristle drag, pores, hairline cracks
+  {
     float nr=smoothstep(16.,1.2,dist); if(nr>.01){ vec3 q=P*uDet; vec3 an=abs(vO); vec2 bu=an.y>.7?q.xz:vec2(q.x+q.z,q.y); float dr=n2(vec2(bu.x*3.1+bu.y*.7,bu.y*17.))*.6+n2(vec2(bu.x*41.,bu.y*6.))*.4; float po=n3(q*23.); float ck=1.-abs(2.*n3(q*3.7+fbm3(q*2.)*2.)-1.);
       alb*=mix(1.,(.62+.72*dr)*(.86+.28*po),nr*uGrain); alb=mix(alb,alb*.38,smoothstep(.955,.99,ck)*nr*uGrain*.8); alb=max(hsvRot(alb,(dr-.5)*.55*nr*uGrain),0.); N=normalize(N+(vec3(dr,po,n3(q*19.+7.))-.5)*.30*nr*uGrain); } }
-  // ---- shared light rig ----
   float nl=dot(N,uSun); float sh=shadow(vW,normalize(vN)*FACE); float df=max((nl+wrap)/(1.+wrap),0.)*mix(sh,1.,wrap*.25);
   vec3 amb=mix(uAmbB,uAmbA,N.y*.5+.5)*ao; vec3 c=alb*(uSunCol*df+amb+uShTint*(1.-df)*.10);
   vec3 H=normalize(uSun+V); c+=uSunCol*spec*pow(max(dot(N,H),0.),gl)*sh*(1.-uEnc*.7);
@@ -1792,7 +1740,6 @@ void main(){
 #endif
 }`;
 
-// shared, frame-global uniforms ---------------------------------------------
 const Glob = {
   uT: { value: 0 },
   uNoise: { value: null },
@@ -1951,12 +1898,8 @@ function makeMat(wu, kind, o = {}) {
   return m;
 }
 
-// ============================================================================
-//  POST - depth-aware oil strokes, Orton glow, crease AO, 90s dither
-// ============================================================================
 const POST_V = `varying vec2 vUv; void main(){ vUv=position.xy*.5+.5; gl_Position=vec4(position.xy,0.,1.); }`;
-const GL_COAT = /* glsl */ `
-    // one coat of paint. ht accumulates thickness so the strokes can be lit from the side
+const GL_COAT = `
     vec3 layer(vec2 fc,float size,float asp,float seed,vec3 base,float z0,float amt,float calm,inout float ht){
       vec2 g=(fc+uOrg)/size, ig=floor(g); float best=-1.; vec3 c=base; float cov=0., hh=ht;
       for(int j=-1;j<=1;j++) for(int i=-1;i<=1;i++){
@@ -1970,9 +1913,6 @@ const GL_COAT = /* glsl */ `
 const POST = {
   down: `varying vec2 vUv; uniform sampler2D tC; uniform vec2 uPx; void main(){ vec3 c=vec3(0.); for(int i=0;i<4;i++){ vec2 o=vec2(float(i&1)*2.-1.,float(i>>1)*2.-1.); c+=min(texture2D(tC,vUv+o*uPx).rgb,vec3(9.)); } gl_FragColor=vec4(c*.25,1.); }`,
   blur: `varying vec2 vUv; uniform sampler2D tC; uniform vec2 uPx; void main(){ vec3 c=texture2D(tC,vUv).rgb*.2; c+=(texture2D(tC,vUv+uPx*1.4).rgb+texture2D(tC,vUv-uPx*1.4).rgb)*.18; c+=(texture2D(tC,vUv+uPx*3.4).rgb+texture2D(tC,vUv-uPx*3.4).rgb)*.13; c+=(texture2D(tC,vUv+uPx*6.4).rgb+texture2D(tC,vUv-uPx*6.4).rgb)*.09; gl_FragColor=vec4(c,1.); }`,
-  // stroke direction field: along contours, stored as a doubled angle so it filters
-  // The back of a doorway.  There is nothing to see there, but it is not nothing: what
-  // lies beyond swims a little, as through old glass, and its colours come apart
   warp: `varying vec2 vUv; uniform sampler2D tC; uniform vec4 uPane[3]; uniform mat4 uInv[3]; uniform vec4 uHow[3]; uniform vec2 uTan; uniform float uTime; ${GL_NOISE}
     vec4 look(vec2 o, float t, vec4 s){ vec4 b=texture2D(tC,clamp(vUv+o,.001,.999)); return b.a<t*.98?s:b; }
     void main(){ vec4 s=texture2D(tC,vUv), c=s; vec3 d=vec3((vUv*2.-1.)*uTan,-1.);
@@ -1998,7 +1938,7 @@ const POST = {
       vec2 q=uv-.5; if(uStress>0.) uv+=q*dot(q,q)*uStress*.12*sin(uTime*9.);
       vec2 fc=uv*uRes; vec4 s=texture2D(tC,uv); vec3 c=s.rgb; float z=s.a;
       float un=uRes.y/1080.;
-      { // crease occlusion from planar 1/z
+      {
         float iz=1./max(z,.05), oc=0., ed=0.; float r=clamp(14.*un*6./max(z,1.),1.5,16.);
         for(int i=0;i<4;i++){ float a=float(i)*.785+n2(fc*.7)*1.2; vec2 o=vec2(cos(a),sin(a))*r*(.5+.5*float(i&1)); float za=1./max(texture2D(tC,(fc+o)/uRes).a,.05), zb=1./max(texture2D(tC,(fc-o)/uRes).a,.05); float k=((za+zb)*.5-iz)*z; oc+=smoothstep(.002,.05,k)*smoothstep(.6,.2,k); ed=max(ed,smoothstep(.10,.5,-k)); }
         c*=1.-oc*.17*smoothstep(70.,20.,z); c=mix(c,c*vec3(.32,.22,.42),ed*uInk*smoothstep(60.,8.,z)); }
@@ -2014,12 +1954,7 @@ const POST = {
     }`,
 };
 
-// ============================================================================
-//  WORLD - a self-contained painted space with its own sky, light and solids
-// ============================================================================
 const Worlds = {};
-// Does this shape have an opening you could look into?  Over any closed surface the
-// sums below come out even, whichever way it is bent; a rim or a hole upsets them.
 const _open = new WeakMap();
 function isOpen(g) {
   if (_open.has(g)) return _open.get(g);
@@ -2108,7 +2043,6 @@ class World {
     this.exp = env.exp || 1;
     this.paint = env.paint || [6, 60];
     this.ink = env.ink === undefined ? 0.55 : env.ink;
-    // palette of stock materials, tuned per world by overrides
     const d = (n, k, p) => this.def(n, k, p);
     d('stone', K.STONE, { B: 0x6a4a5a, Q: [0.7, 1.4, 0.25, 1.1] });
     d('marble', K.MARBLE, { B: 0x3a2f4a, Q: [0.5, 7, 0.8, 0] });
@@ -2142,7 +2076,6 @@ class World {
     if (!d) throw new Error('no material ' + n);
     return d.m || (d.m = makeMat(this.u, d.kind, d.o));
   }
-  // the same paint on both faces, for whatever can be looked into
   both(n) {
     const m = this.mat(n),
       d = this.mats[n];
@@ -2166,7 +2099,6 @@ class World {
     const d = this.mats[n];
     return makeMat(this.u, d.kind, { ...d.o, ...over });
   }
-  // static geometry: merged by material + 70m cell for culling; also feeds collision
   put(g, mat, m, c, o = {}) {
     if (o.solid !== false) this.solid.add(o.hull || g, m);
     if (o.ghost) return;
@@ -2190,8 +2122,6 @@ class World {
     if (!b) this.buckets.set(k, (b = []));
     b.push({ g, m, c, light: o.solid === false });
   }
-  // Nothing may grow or hang in front of a doorway.  For upright doors that is the
-  // opening and the ground you cross to reach it; for floors and ceilings, the hole.
   clearDoors() {
     const doors = this.portals.filter((p) => !p.free),
       plant = /^(leaf|kelp|grass|flower|petal)/,
@@ -2199,8 +2129,6 @@ class World {
       l = v3(),
       s = new THREE.Sphere();
     if (!doors.length) return;
-    // in the drowned town the seagrass before the door is as it should be, only
-    // none of it stands in the doorway: clear at first, then thicker by degrees
     if (this.id === 'drown') {
       for (const im of this.scene.children) {
         if (!im.userData.plant) continue;
@@ -2225,7 +2153,6 @@ class World {
       return;
     }
     const flat = (p) => p.flatUp || p.ceil,
-      // is this point in the way of p?  e widens the opening, z0 is how close it starts
       bars = (p, at, e, z0) => {
         p.local(at, l);
         if (flat(p))
@@ -2238,7 +2165,6 @@ class World {
           l.y > -p.h / 2 - 1.2
         );
       };
-    // scattered tufts and flowers are folded away one by one
     for (const im of this.scene.children) {
       if (!im.userData.plant) continue;
       const E = im.instanceMatrix.array;
@@ -2257,7 +2183,6 @@ class World {
       }
       im.instanceMatrix.needsUpdate = true;
     }
-    // leaves are judged by every point they have; small loose ornament by its middle
     const gone = new Set(),
       hides = ({ g, m, light }, leafy) => {
         if (!leafy && !light) return false;
@@ -2293,7 +2218,6 @@ class World {
     }
     if (this.deco) this.deco = this.deco.filter((b) => !gone.has(b.m || b.g));
   }
-  // moving object
   obj(g, mat, c, parent) {
     const mesh = new THREE.Mesh(
       g.attributes.aC && c === undefined
@@ -2309,7 +2233,6 @@ class World {
     return mesh;
   }
   scatter(g, mat, list, cell = 20) {
-    // list: {m:Matrix4, c:Color}
     if (!g.attributes.aC) tint(g);
     const bins = new Map();
     for (const it of list) {
@@ -2372,7 +2295,6 @@ class World {
     m.userData.nosh = 1;
     this.scene.add(m);
   }
-  // multiplane camera panes: {R, h, y, type, freq, seed, top, bot, par}
   pane(o) {
     const g = new THREE.CylinderGeometry(o.R, o.R, o.h, 72, 1, true).translate(
       0,
@@ -2486,8 +2408,6 @@ class World {
     this.shyAway();
     for (const f of this.sealed || []) f();
   }
-  // Ornament has no weight for the feet, but the eye must never pass through it.
-  // Whatever hangs within reach of a standing head gets a rough shell of its own.
   shyAway() {
     const S0 = (this.shy = new Solid(1.5)),
       N = this.nav,
@@ -2525,7 +2445,6 @@ class World {
     S0.build();
   }
   pickLights(p) {
-    // nearest four, faded at the hand-over distance so nothing pops
     const L = this.lights,
       U = this.u.uPL.value,
       C = this.u.uPC.value;
@@ -2543,9 +2462,6 @@ class World {
 }
 World.d = v3();
 
-// ============================================================================
-//  PORTALS - any orientation, seamless, view-correct, gravity-remapping
-// ============================================================================
 const Portals = {};
 const R180 = new M4().makeRotationY(PI);
 class Portal {
@@ -2624,9 +2540,6 @@ class Portal {
   }
 }
 
-// ============================================================================
-//  ENGINE - render graph
-// ============================================================================
 class Engine {
   constructor(canvas) {
     const r = (this.r = new THREE.WebGLRenderer({
@@ -2659,7 +2572,7 @@ class Engine {
       });
     this.main = rt(4);
     this.prt = [rt(2), rt(2)];
-    this.prt2 = [rt(2), rt(2)]; // doors seen through doors
+    this.prt2 = [rt(2), rt(2)];
     this.vcam2 = this.cam.clone();
     this.vcam2.matrixAutoUpdate = this.vcam2.matrixWorldAutoUpdate = false;
     this.fr2 = new THREE.Frustum();
@@ -2673,7 +2586,7 @@ class Engine {
     this.mir = rt(0);
     this.q1 = rt(0, 1);
     this.q2 = rt(0, 1);
-    this.bent = rt(0, 1); // the picture again, with the backs of doorways in it
+    this.bent = rt(0, 1);
     this.fl = this.dirF;
     this.flB = this.dirF.clone();
     this.quad = new THREE.Mesh(
@@ -2786,7 +2699,6 @@ class Engine {
     this.r.render(this.qs, this.qc);
   }
   bakeShadow(w) {
-    // static world -> one depth map, rendered once
     if (w.baked || !w.shadowBox) {
       w.baked = true;
       return;
@@ -2871,7 +2783,7 @@ class Engine {
       }
     for (const e of w.ents) {
       const d = e.pos.distanceTo(_v1),
-        v = d < (w.env.enclosed ? 46 : 95); // however many doors away
+        v = d < (w.env.enclosed ? 46 : 95);
       if (!e.gone) {
         e.g.visible = v;
         if (e.root) e.root.visible = v;
@@ -2890,10 +2802,6 @@ class Engine {
     this.r.clear();
     this.r.render(w.scene, cam);
   }
-  // ---- what shiny things see -------------------------------------------------------
-  // Two boxes of pictures to a place.  One is in use while the other is painted, a side
-  // at a time; then the new one is faded in over the old.  All of it is the real place,
-  // creatures included, taken from where you stand.
   watch(w, pos, live, dt) {
     const S6 = 256,
       u = w.u,
@@ -2949,7 +2857,6 @@ class Engine {
     }
     this.cube.position.copy(pr.at[pr.into]);
     this.cube.updateMatrixWorld(true);
-    // doors show their swirl in there: their real view only fits your own eye
     const doors = w.portals.map((p) => [
       p.mat.uniforms.uLive.value,
       p.deep.visible,
@@ -3013,8 +2920,6 @@ class Engine {
     list.sort((a, b) => b.score - a.score);
     return list.slice(0, 2);
   }
-  // Seen through door p, D.world has doors of its own.  Up to two of them get a
-  // real view as well, clipped to the sliver of screen where both openings overlap.
   deeper(D, vc, b, W, H, proj) {
     const list = [],
       cp = _n1.setFromMatrixPosition(vc.matrixWorld);
@@ -3028,7 +2933,7 @@ class Engine {
       const dist = cp.distanceTo(q.pos),
         side = _n2.subVectors(cp, q.pos).dot(q.n);
       if (side <= 0.02 || dist > 70) continue;
-      if (_n2.subVectors(q.pos, D.pos).dot(D.n) < -0.2) continue; // behind the doorway
+      if (_n2.subVectors(q.pos, D.pos).dot(D.n) < -0.2) continue;
       _sph.center.copy(q.pos);
       _sph.radius = q.rad;
       if (!this.fr2.intersectsSphere(_sph)) continue;
@@ -3044,8 +2949,6 @@ class Engine {
     list.sort((a, c) => c.area - a.area);
     return list.slice(0, 2);
   }
-  // Narrow a camera to a window of the picture.  Every pixel lands where it would
-  // have anyway, but whatever lies outside the opening is never sent to be drawn
   crop(cam, rt, x, y, w, h) {
     x = clamp(x, 0, rt.width - 1);
     y = clamp(y, 0, rt.height - 1);
@@ -3065,7 +2968,6 @@ class Engine {
     }
     cam.projectionMatrixInverse.copy(cam.projectionMatrix).invert();
   }
-  // draw one world as seen out of door D, hiding the door we are looking through
   through(D, vc, rt) {
     const L = D.world.portals,
       hide = L.map((q) => [q.deep.visible, q.face.visible]);
@@ -3129,7 +3031,6 @@ class Engine {
           Math.ceil(o.r[3] * f) + 5,
         );
         this.sub = 2;
-        // past the second door there is only the swirl
         for (const q of Q.world.portals) q.mat.uniforms.uLive.value = 0;
         this.through(Q, v2, r2);
         this.beyond.add(Q.world);
@@ -3164,7 +3065,6 @@ class Engine {
     Glob.uRes.value.set(this.W, this.H);
     this.draw(w, cam, this.main);
     this.post(w, st);
-    // your own surroundings first, then whatever shows through the doors
     this.beat6 = !this.beat6;
     if (this.beat6) {
       const hv = st.hands && st.hands.visible;
@@ -3183,7 +3083,6 @@ class Engine {
     if (st.adapt) this.adapt(dt);
   }
   rect(p, cam, W, H) {
-    // screen bounds of a portal, for scissoring
     let x0 = 1,
       y0 = 1,
       x1 = 0,
@@ -3251,7 +3150,6 @@ class Engine {
     this.noGrass = false;
     return true;
   }
-  // doorways seen from behind; the picture is only redrawn when there are any
   behind(w, cam) {
     const u = this.pWarp.uniforms,
       cp = _n1.setFromMatrixPosition(cam.matrixWorld),
@@ -3264,8 +3162,6 @@ class Engine {
       const side = -_n2.subVectors(cp, p.pos).dot(p.n),
         d = cp.distanceTo(p.pos);
       if (side <= 0.02 || d > 34) continue;
-      // two doors back to back: from here you see the front of the other one, and a
-      // real view through it is not to be disturbed
       if (
         w.portals.some(
           (q) =>
@@ -3301,7 +3197,6 @@ class Engine {
       q2 = 1 / this.q1.height,
       view = this.behind(w, this.cam);
     this.pass(this.pDown, view, this.q1, 1 / this.W, 1 / this.H);
-    // strokes remember which way they lay, the more so the faster you go
     {
       const dt = clamp(this.dt || 0.016, 0.004, 0.1),
         c = this.cam.position,
@@ -3321,8 +3216,6 @@ class Engine {
     this.pass(this.pBlur, this.q2, this.q1, 0, q2);
     const u = this.pFin.uniforms,
       ppr = this.H / (2 * Math.tan((this.cam.fov * PI) / 360));
-    // the strokes ride on how far the view really turned, so neither a door
-    // nor a change of lens can make the whole canvas slide
     const org = this.org || (this.org = new THREE.Vector2()),
       q0 = this.q0 || (this.q0 = this.cam.quaternion.clone()),
       dq = _cq.copy(q0).invert().multiply(this.cam.quaternion);
@@ -3333,7 +3226,6 @@ class Engine {
     }
     q0.copy(this.cam.quaternion);
     u.uOrg.value.copy(org);
-    // and the light of a new place is walked into, not switched on
     const L =
         this.mood ||
         (this.mood = {
@@ -3364,7 +3256,6 @@ class Engine {
     this.pass(this.pFin, view, null);
   }
   adapt(dt) {
-    // hold frame rate by trading resolution, never detail
     if (dt > 0.2) return;
     this.times += dt;
     if (++this.frames < 50) return;
@@ -3392,11 +3283,7 @@ const _v1 = v3(),
   _c4 = new V4(),
   _sph = new THREE.Sphere();
 
-// ============================================================================
-//  INHABITANTS - parts
-// ============================================================================
 const Parts = {
-  // sculpted hand, wrist at origin, fingers +Y, palm +Z. long: finger stretch, curl: 0 open .. 1 fist
   hand: (long = 1, curl = 0.25) =>
     once('hand' + long + curl, () => {
       const caps = [],
@@ -3457,10 +3344,8 @@ const Parts = {
         G.sdf(f, [-0.12, -0.05, -0.05], [0.085, L + 0.03, 0.13], 0.0075),
       );
     }),
-  // half of a porcelain face; the other half is mirrored, so that it can open
   halfMask: () =>
     once('hmask', () => {
-      // the two halves meet in a fine line down the middle, which holds still
       const f = (x0, y, z) => {
         const x = Math.abs(x0);
         let d = S.ell(x, y, z, 0.235, 0.36, 0.23);
@@ -3573,7 +3458,6 @@ function placeSeg(m, a, b) {
   m.scale.y = l;
 }
 function ik2(a, t, l1, l2, pole, out) {
-  // t gets clamped to reach
   _b.subVectors(t, a);
   let L = _b.length();
   if (L < 1e-4) {
@@ -3589,10 +3473,6 @@ function ik2(a, t, l1, l2, pole, out) {
   if (_c.lengthSq() < 1e-6) _c.set(1, 0, 0);
   return out.copy(a).addScaledVector(_b, k).addScaledVector(_c.normalize(), h);
 }
-// ---------------------------------------------------------------------------
-//  HANDS.  The sculpt is a left hand: fingers +Y, palm +Z, thumb -X.
-//  A creature faces +Z, so its left is +X.  side: +1 left, -1 right.
-// ---------------------------------------------------------------------------
 const _hx = v3(),
   _hy = v3(),
   _hz = v3(),
@@ -3604,7 +3484,6 @@ const _hx = v3(),
 const Palm = {
   fin: v3(),
   pal: v3(),
-  // where the fingers go and which way the palm looks, for each kind of gesture
   mode(name, s, dir) {
     const f = this.fin.copy(dir),
       p = this.pal;
@@ -3613,7 +3492,7 @@ const Palm = {
         f.set(dir.x * 0.25, dir.y, dir.z);
         p.set(-s, -0.45, -0.1);
         break;
-      case 'grab': // either side of a head, fingers past the ears
+      case 'grab':
         f.set(dir.x * 0.12, dir.y * 0.6, dir.z);
         p.set(-s, 0, 0.1);
         break;
@@ -3656,7 +3535,6 @@ const Palm = {
     f.normalize();
     return this;
   },
-  // no wrist bends further than a wrist does
   wrist(dir, max) {
     const f = this.fin,
       a = f.angleTo(dir);
@@ -3677,7 +3555,6 @@ const Palm = {
     ease < 1 ? h.quaternion.slerp(_hq, ease) : h.quaternion.copy(_hq);
     h.scale.set(side > 0 ? size : -size, size, size);
   },
-  // push a wrist until wrist, knuckles and fingertips all clear a turned body
   clear(tp, len, pad, radius, o = {}) {
     for (let it = 0; it < 3; it++) {
       let any = false;
@@ -3705,7 +3582,6 @@ const Palm = {
       if (low < o.floor) tp.y += o.floor - low;
     }
   },
-  // keep to your own side, so that the two never pass through each other
   side(tp, s, len, pad) {
     const m = pad * 1.05;
     if (tp.x * s < m) tp.x = s * m;
@@ -3715,7 +3591,6 @@ const Palm = {
       this.fin.normalize();
     }
   },
-  // stop short of walls and furniture
   walls(w, frame, sh, tp, len, pad) {
     if (!w.solid.T) return;
     _hp.copy(tp).addScaledVector(this.fin, len + pad);
@@ -3740,9 +3615,6 @@ const markDyn = (o) =>
     c.userData.dyn = 1;
   });
 
-// ============================================================================
-//  INHABITANTS - behaviour
-// ============================================================================
 class Ent {
   constructor(world, o) {
     Object.assign(
@@ -3806,15 +3678,14 @@ class Ent {
     return out.set(this.pos.x, this.pos.y + this.eyeY, this.pos.z);
   }
   sense(P, G0) {
-    if (P.slid > 0) return 0; // gone under the rail: nobody saw where
+    if (P.slid > 0) return 0;
     const d = this.near,
-      riled = this.riled > 0; // provoked: sharper, farther, wider, for a good while
+      riled = this.riled > 0;
     if (this.hear)
       return d < Math.max(P.noise, 1.4) * (riled ? 1.4 : 1) &&
         Math.abs(P.pos.y - this.pos.y) < 9
         ? 1
         : 0;
-    // crouched you are small; crouched and still you are nearly furniture
     const still = P.crouch && Math.hypot(P.vel.x, P.vel.z) < 0.4;
     let S0 =
       this.sight *
@@ -3837,7 +3708,6 @@ class Ent {
     }
     return this.los ? 1.15 - d / S0 : 0;
   }
-  // near: with you in plain view, a few steps off is close enough
   touches(P, near) {
     if (P.slip) return false;
     const d = Math.hypot(P.pos.x - this.pos.x, P.pos.z - this.pos.z),
@@ -3849,7 +3719,6 @@ class Ent {
     _e2.set(P.pos.x, P.pos.y + Math.min(1.1, P.h * 0.8), P.pos.z);
     return !this.world.blocked(_e1, _e2);
   }
-  // ---- noticing takes time, and more of it the less there is to notice --------
   notice(see, P, dt, active, G0) {
     if (!active) return;
     if (G0 && G0.safe > 0) {
@@ -3872,7 +3741,7 @@ class Ent {
             Math.atan2(P.pos.x - this.pos.x, P.pos.z - this.pos.z),
           ),
         );
-        k *= lerp(1, 0.45, smooth(this.fov * 0.4, this.fov, a)); // corner of the eye
+        k *= lerp(1, 0.45, smooth(this.fov * 0.4, this.fov, a));
         k *= P.crouch ? 0.5 : P.noise > 9 ? 1.35 : 1;
       }
       this.sus = Math.min(
@@ -3887,7 +3756,6 @@ class Ent {
         this.sus - dt * (this.state === 'wonder' ? 0.24 : 0.36),
       );
     if (!see || !(P.crime || this.hear) || this.sus < 0.2) return;
-    // the idea of where you are trails behind the truth, and is vague until it is sure
     if (!this.knows) {
       this.knows = true;
       this.last.copy(P.pos);
@@ -3942,7 +3810,6 @@ class Ent {
     }
   }
   step(target, speed, dt, G0) {
-    // follow nav toward target, returns true on arrival
     this.re -= dt;
     if (this.fly) {
       _e1.copy(target);
@@ -4009,7 +3876,6 @@ class Ent {
     if (this.state === 'alert' || this.state === 'hunt') this.riled = 20;
     else this.riled = P.crime ? Math.max(0, (this.riled || 0) - dt) : 0;
     this.notice(see, P, dt, active, G0);
-    // nothing left to be angry about
     const cross =
       this.state === 'hunt' ||
       this.state === 'alert' ||
@@ -4025,7 +3891,6 @@ class Ent {
       this.knows = false;
     }
     const o0 = _e3.copy(this.pos);
-    // it knows only where it thinks you are
     const facing = Math.atan2(
       this.last.x - this.pos.x,
       this.last.z - this.pos.z,
@@ -4059,7 +3924,7 @@ class Ent {
           this.path = null;
         }
         break;
-      case 'wonder': // something was there.  It stops, turns, and goes to look
+      case 'wonder':
         if (this.st < 0.9) this.turn(facing, dt, 2.4);
         else if (this.walk && !see)
           this.step(this.last, this.walk * 1.25, dt, G0);
@@ -4081,7 +3946,6 @@ class Ent {
           this.st = 0;
           this.re = 0;
           this.seen = 0;
-          // the noise carries a little way: others look up, but have seen nothing
           for (const e of this.world.ents)
             if (
               e !== this &&
@@ -4106,7 +3970,6 @@ class Ent {
         const there =
           Math.hypot(this.last.x - this.pos.x, this.last.z - this.pos.z) < 1.3;
         this.hunt(P, dt, G0);
-        // it has to lay hold of you: body against body, for a breath, nothing between
         this.hold =
           this.touches(P, see) && this.canGrab(P, G0)
             ? (this.hold || 0) + dt
@@ -4123,7 +3986,7 @@ class Ent {
         }
         break;
       }
-      case 'search': // lost you: looks about, tries a couple of likely places
+      case 'search':
         this.poke(dt, G0);
         if (this.sus >= 1 && P.crime && active) {
           this.state = 'hunt';
@@ -4154,7 +4017,6 @@ class Ent {
     const hot =
       this.state === 'hunt' || this.state === 'alert' || this.grab > 0;
     this.open = damp(this.open, hot ? 1 : 0, hot ? 7 : 2, dt);
-    // eyes rest on you only while you can be seen; after that, on the last place you were
     if (see || this.grab) this.gazeT = 1.2;
     else this.gazeT = Math.max(0, (this.gazeT || 0) - dt);
     if (this.gazeT > 0 && (active || this.grab))
@@ -4174,7 +4036,6 @@ class Ent {
       }
       this.look.lerp(_e1, 1 - Math.exp(-1.6 * dt));
     }
-    // robe drag, squash-and-stretch smear
     const sp = this.pos.distanceTo(o0) / Math.max(dt, 1e-3),
       dx = this.pos.x - o0.x,
       dz = this.pos.z - o0.z,
@@ -4202,7 +4063,7 @@ class Ent {
       this.pt = f;
       this.g.updateMatrixWorld();
       this.pose(f / 12, dtp, G0);
-    } // drawn "on twos"
+    }
   }
   hunt(P, dt, G0) {
     this.step(this.last, this.run, dt, G0);
@@ -4228,7 +4089,6 @@ const _e1 = v3(),
   _e4 = v3(),
   _e5 = v3();
 
-// ---- the tall gardeners / keepers: robe, ruff, a face that opens -----------
 class Watcher extends Ent {
   constructor(w, o) {
     super(w, {
@@ -4437,7 +4297,6 @@ class Watcher extends Ent {
     }
   }
 }
-// ---- marble mourners: move only when unwatched -----------------------------
 class Mourner extends Ent {
   constructor(w, o) {
     super(w, {
@@ -4583,7 +4442,6 @@ class Mourner extends Ent {
     }
   }
 }
-// ---- drifting orreries ------------------------------------------------------
 class Drifter extends Ent {
   constructor(w, o) {
     super(w, {
@@ -4647,7 +4505,7 @@ class Drifter extends Ent {
       );
     });
     this.rings[2].add(this.rings[1]);
-    this.rings[1].add(this.rings[0]); // a true gimbal: each ring swings on pins in the next, and the innermost grips the eye
+    this.rings[1].add(this.rings[0]);
     const rb = [];
     const r = rng(5);
     for (let i = 0; i < 11; i++) {
@@ -4744,7 +4602,6 @@ class Drifter extends Ent {
     );
   }
 }
-// ---- the hound that is only drawings: five panes, eight frames --------------
 const HoundArt = { tex: null };
 function houndAtlas() {
   if (HoundArt.tex) return HoundArt.tex;
@@ -4970,14 +4827,11 @@ class Hound extends Ent {
     this.fr = 0;
     markDyn(this.g);
   }
-  // It runs where it likes, but a drawing has only two sides.  The paper is held at
-  // an angle to whoever is looking, never edge on: coming straight for you, it is seen
-  // three-quarters, and broader still once it has you.
   update(dt, G0) {
     super.update(dt, G0);
     if (this.shown === undefined) this.shown = this.yaw;
     const eye = this.seenFrom(G0),
-      carried = this.grab && G0.cap && G0.cap.pop; // your head is in its mouth: hold still
+      carried = this.grab && G0.cap && G0.cap.pop;
     if (carried) {
       this.g.rotation.y = this.shown;
       return;
@@ -4988,7 +4842,6 @@ class Hound extends Ent {
         off = angDiff(v, this.yaw),
         a = Math.abs(off),
         least = this.grab ? 1.15 : 0.95;
-      // which side it shows changes only once it has clearly turned the other way
       if (!this.sideS || (a > 0.45 && a < PI - 0.45))
         this.sideS = off < 0 ? -1 : 1;
       to =
@@ -4999,7 +4852,6 @@ class Hound extends Ent {
     this.shown += angDiff(this.shown, to) * (1 - Math.exp(-13 * dt));
     this.g.rotation.y = this.shown;
   }
-  // where the looking is done from, through a door if need be
   seenFrom(G0) {
     const cam = G0.e && G0.e.cam,
       w = G0.P && G0.P.world;
@@ -5041,7 +4893,6 @@ class Hound extends Ent {
     );
   }
 }
-// ---- the concierge: a corridor-long spine that walks on the walls -----------
 class Concierge extends Ent {
   constructor(w, o) {
     super(w, {
@@ -5167,7 +5018,7 @@ class Concierge extends Ent {
       0xffc860,
       this.root,
     );
-    /* hung from the chin */ this.arms = [];
+    this.arms = [];
     for (let i = 0; i < 8; i++) {
       const s = i % 2 ? 1 : -1;
       this.arms.push({
@@ -5291,7 +5142,6 @@ class Concierge extends Ent {
       placeSeg(a.u, sh, el);
       placeSeg(a.f, el, tp);
       a.h.position.copy(tp);
-      // flat against whatever it climbs: palm to the wall, fingers up the corridor
       const fw = _e5.copy(ahead).normalize();
       if (this.grab && a.i < 2) {
         Palm.fin.copy(fw).setY(0.15);
@@ -5316,10 +5166,6 @@ class Concierge extends Ent {
   }
 }
 
-// ============================================================================
-//  AMBIENT LIFE
-// ============================================================================
-// small hooded pilgrims; they turn, a little late, to keep you in view
 class Choir {
   constructor(w, spots, col = 0x4a3a7a) {
     this.w = w;
@@ -5437,7 +5283,6 @@ class Choir {
   }
 }
 const _m1 = new M4();
-// elephantine stilt-walkers crossing the far distance
 class Stilt {
   constructor(w, o) {
     this.w = w;
@@ -5567,7 +5412,6 @@ class Stilt {
     }
   }
 }
-// paper mantas; wings flap in the vertex shader
 function flock(w, n, o) {
   const g = once('manta', () => {
     const P = [],
@@ -5623,7 +5467,6 @@ function flock(w, n, o) {
     im.instanceMatrix.needsUpdate = true;
   });
 }
-// ambient jellies / lanterns: bob in place
 function bobbers(w, geo, mat, list, amp = 0.6) {
   const im = new THREE.InstancedMesh(
     geo.attributes.aC ? geo : tint(geo),
@@ -5655,9 +5498,6 @@ function bobbers(w, geo, mat, list, amp = 0.6) {
   return im;
 }
 
-// ============================================================================
-//  THE EYES - alive on the stalk, gold in the hand
-// ============================================================================
 class GoldEye {
   constructor(w, id, x, y, z, s = 0.24) {
     this.id = id;
@@ -5751,7 +5591,7 @@ class GoldEye {
       }
       return merge(p);
     });
-    /* the optic stalk carries it */ this.nest = w.obj(
+    this.nest = w.obj(
       nest,
       w.own('skin', { B: 0xffb060 }),
       undefined,
@@ -5763,9 +5603,6 @@ class GoldEye {
     this.light = w.light(x, y + 0.3, z, 0xffa040, 2.2, 0.35);
     this.blink = 0;
   }
-  // What held the eye does not just go.  Its tips are dragged up after the eye, let
-  // go, whip back, and then the whole of it winds itself down into the stand, the
-  // tips first and the feet last, like an anemone that has been touched.
   letGo() {
     if (!this.nest0) this.nest0 = this.nest.geometry;
     const g = this.nest0.clone();
@@ -5811,7 +5648,6 @@ class GoldEye {
         z = a.getZ(i),
         h = clamp((y + 1.05) / 0.9),
         r = Math.hypot(x, z),
-        // each strand goes in its own time
         own = 0.12 * Math.sin(Math.atan2(z, x) * 3 + this.id),
         w = smooth(0, 1, k * 1.85 - (1 - h) * 0.7 - own * (1 - k)),
         an =
@@ -5863,11 +5699,7 @@ class GoldEye {
   }
 }
 
-// ============================================================================
-//  ORNAMENT - a carver's pattern book.  All pieces face +Z, grow along +Y.
-// ============================================================================
 const Orn = {
-  // lobed acanthus leaf that rolls forward at the tip
   leaf: (h = 1, w = 0.5, curl = 0.6, nv = 9, nu = 6) =>
     once(['leaf', h, w, curl, nv, nu].join(), () => {
       const P = [],
@@ -5903,7 +5735,7 @@ const Orn = {
             d = c + 1;
           I.push(a, b, d, a, d, c, a, d, b, a, c, d);
         }
-      const g = mk(P, I); // two-sided; normals recomputed from the front faces only
+      const g = mk(P, I);
       const f = mk(
         P,
         I.filter((_, k) => k % 12 < 6),
@@ -5994,7 +5826,6 @@ const Orn = {
       });
     return merge(p);
   },
-  // swag of leaves and fruit between two points
   garland: (L, sag = 0.5, seed = 1) =>
     once(['gar', L.toFixed(2), sag, seed].join(), () => {
       const r = rng(seed),
@@ -6119,7 +5950,6 @@ const Orn = {
       g.scale(h, h, h);
       return g;
     }),
-  // vine scrolls on a plane; w x h panel
   filigree: (w, h, seed = 1, th = 0.022) =>
     once(['fil', w.toFixed(2), h.toFixed(2), seed, th].join(), () => {
       const r = rng(seed * 31 + 7),
@@ -6208,7 +6038,6 @@ const Orn = {
     }
     return merge(p);
   },
-  // a face wearing a shell: keystones, fountains, warnings
   mascaron: () =>
     once('masc', () => {
       const p = [
@@ -6356,7 +6185,6 @@ const Orn = {
     });
     return merge(p);
   },
-  // sprinkle leaves over any surface; this is what turns a solid into a plant
   leafy: (g, n, size, seed = 1, minY = -1e9) => {
     const r = rng(seed),
       p = g.attributes.position,
@@ -6491,7 +6319,6 @@ const Orn = {
       return merge(p);
     }),
 };
-// Corinthian column: base mouldings, entasis, flutes that stop short, carved capital
 const _colMemo = {};
 function columnRich(h, r, fl) {
   const k = [h, r, fl].join();
@@ -6544,7 +6371,6 @@ function columnRich(h, r, fl) {
     })())
   );
 }
-// a wall panel with cornice, pilasters, relief
 function richWall(w, mat, M, W, H, c, c2, trim = 'gold') {
   const L = (g, m, mt, cc) =>
     w.put(g, mt || mat, mul(M, m), cc === undefined ? c2 : cc, {
@@ -6601,11 +6427,7 @@ function richWall(w, mat, M, W, H, c, c2, trim = 'gold') {
   }
 }
 
-// ---------------------------------------------------------------------------
-//  COSTUME - layered over the bare anatomies
-// ---------------------------------------------------------------------------
-const CANDLE = (i) => 0.1 + (((i * 7) % 11) / 11) * 0.13; // eleven candles, burnt to eleven lengths
-// front surface of a sculpt under (x, y): lets small parts be seated instead of guessed
+const CANDLE = (i) => 0.1 + (((i * 7) % 11) / 11) * 0.13;
 const surfZ = (g, x, y) => {
   const p = g.attributes.position,
     n = g.index ? g.index.count : p.count,
@@ -6658,7 +6480,6 @@ const Costume = {
     gm.uniforms.uBend = e.robeM.uniforms.uBend;
     const trim = once('wtrim', () => {
       const p = [],
-        // the robe's own outline, without steps in it
         out = (y) => {
           for (let i = 0; i < 160; i++) {
             const a = prof(i / 160),
@@ -6667,7 +6488,6 @@ const Costume = {
           }
           return 0.1;
         },
-        // lay a flat piece round the front of the robe, standing off it by lift
         round = (g, y0, lift) => {
           const q = g.clone(),
             v = q.attributes.position;
@@ -6680,7 +6500,6 @@ const Costume = {
           q.computeVertexNormals();
           return q;
         },
-        // part of a hoop: only the front of it
         arc = (y, k, t) =>
           G.tube(
             Array.from({ length: 11 }, (_, i) => {
@@ -6698,7 +6517,7 @@ const Costume = {
       for (let i = 0; i < 26; i++) {
         const a = (i / 26) * TAU,
           r = at(0.16) * 1.14;
-        if (Math.cos(a) < 0.45) continue; // the back is plain cloth
+        if (Math.cos(a) < 0.45) continue;
         p.push(
           {
             g: Orn.leaf(0.26, 0.17, 0.3, 3, 2),
@@ -6720,8 +6539,6 @@ const Costume = {
         );
       }
       for (const y of [0.14, 0.46]) p.push({ g: arc(y, 1.12, 0.022) });
-      // the front panel comes out from the cloth in three storeys, each narrower than
-      // the last, held on pins and edged with a bar
       for (const [wd, h, lift, k, t] of [
         [0.5, 1.2, 0.012, 4, 0.013],
         [0.36, 1.08, 0.055, 7, 0.013],
@@ -6837,7 +6654,6 @@ const Costume = {
       return merge(p);
     });
     w.obj(trim, gm, undefined, g);
-    // mantle: three scalloped tiers of cloth
     const mant = once('mantle', () =>
       merge(
         [0, 1, 2].map((k) => ({
@@ -6904,7 +6720,6 @@ const Costume = {
       );
       return m;
     });
-    // face: painted tears, lips, a beaded brow
     const fm = once('fmark', () => {
       const p = [];
       for (let i = 0; i < 8; i++) {
@@ -6981,7 +6796,7 @@ const Costume = {
       undefined,
       e.halo,
     );
-    hf.position.z = 0.0; // the halo runs on a pin set in the back of the skull
+    hf.position.z = 0.0;
   },
   mourner(e, c) {
     const w = e.world;
@@ -7128,7 +6943,7 @@ const Costume = {
               16,
               8,
             ),
-          }); // wing roots, growing out of the shoulder blades
+          });
         p.push(
           { g: Orn.garland(0.5, 0.12, 8), m: xf(0, 1.2, 0.235) },
           { g: Orn.rosette(0.07, 3, 7), m: xf(0.2, 1.38, 0.16) },
@@ -7482,7 +7297,7 @@ const Costume = {
       'gold',
       undefined,
       e.b,
-    ); // harp and spider, as in any lamp
+    );
     w.obj(
       once('spmob', () => {
         const p = [{ g: G.torus(0.3, 0.014, 6, 30).rotateX(PI / 2) }];
@@ -7516,9 +7331,6 @@ const Costume = {
   },
 };
 
-// ============================================================================
-//  DOOR FRAMES & SHARED PROPS
-// ============================================================================
 const C3 = (h) => new Col(h);
 const flipGeo = (g) => {
   const i = g.index;
@@ -7611,7 +7423,6 @@ const Frames = {
     L(G.sph(0.2, 16, 12), xf(0, H + 1.05, 0.22), 0xffffff, 'gold');
   },
   round(w, p, c = 0xd8c0a8, mat = 'marble') {
-    // carved ring with beads
     const R = p.w / 2;
     w.put(G.torus(R + 0.3, 0.34, 14, 56), mat, mul(p.m, xf(0, 0, -0.22)), c);
     for (let i = 0; i < 18; i++) {
@@ -7626,7 +7437,6 @@ const Frames = {
     }
   },
   root(w, p, c = 0x8a4a5a, mat = 'stone', seed = 1) {
-    // grown frame
     const W = p.w / 2,
       H = p.h / 2,
       r = rng(seed);
@@ -7679,7 +7489,6 @@ const Frames = {
     }
   },
   slab(w, p, c = 0x4a3a5a, hh = 3, mat = 'stone') {
-    // monolith with the opening cut out
     const W = p.w / 2,
       H = p.h / 2,
       m = (g, x, y, cc = c, mt = mat) =>
@@ -7851,9 +7660,6 @@ const bloom = (c0, c1, h = 0.7) =>
     { g: G.sph(0.05, 7, 5), m: xf(0, h + 0.03, 0), c: 0xffd050 },
   ]);
 
-// ============================================================================
-//  0 - LITTORAL.  The shore everything washes back to.
-// ============================================================================
 function buildShore() {
   const w = new World(
     'shore',
@@ -7960,7 +7766,6 @@ function buildShore() {
   const tm = new THREE.Mesh(w.terrain.geo(sandC), w.mat('sand'));
   w.scene.add(tm);
   {
-    // sea: polar grid that knows how deep the ground beneath it is
     const P = [],
       C = [],
       I = [],
@@ -8043,7 +7848,6 @@ function buildShore() {
     par: 0.86,
     y: -2,
   });
-  // causeway of slightly disagreeing slabs
   w.def('tile', K.CHECK, { B: 0x3a1a3a, Q: [0.86, 0.24, 0, 0] });
   const r = rng(4);
   for (let i = 0; i < 23; i++) {
@@ -8104,7 +7908,6 @@ function buildShore() {
         );
       }
   }
-  // plaza: a ring around the well of the sea
   w.put(
     G.sector(5.4, 13, 0, TAU, 60, 0.56, 0.9),
     'tile',
@@ -8163,7 +7966,6 @@ function buildShore() {
       w.put(
         G.box(wd, 0.6, L / n + 0.0004, 0),
         'tile',
-        // flush: no lip for the light to catch (the draws keep the dice in step)
         xf(lerp(x0, x1, t), 0.25 + 0 * (r() + r()), lerp(z0, z1, t), 0, a),
         i % 2 ? 0xe8c8b0 : 0xf4e0cc,
       );
@@ -8325,8 +8127,7 @@ function buildShore() {
         { solid: false },
       );
     }
-  } // one white stem, up out of the seabed, holds the door over
-  // nine obelisks waiting for nine eyes
+  }
   w.sockets = [
     8, 33, 58, 122, 147, 172, 237, 303, 345, 110, 255, 285, 70, 190,
   ].map((d, i) => {
@@ -8362,7 +8163,6 @@ function buildShore() {
     const l = w.light(x, 4.4, z, 0xffa040, 0, 0.05);
     return { p: v3(x, 3.95, z), eye: null, l };
   });
-  // the hollow head
   {
     const f = (x, y, z) => {
       let d = S.ell(x, y - 5.2, z, 4.6, 6.0, 5.0);
@@ -8421,7 +8221,6 @@ function buildShore() {
       0xc85a5a,
     );
   }
-  // the giant hand and its glass world
   {
     const m = xf(62, 0.4, 4, -0.22, -1.0, 0.12, 34);
     w.put(Parts.hand(1.25, 0.34), 'headst', m, 0xe8c8b0);
@@ -8433,8 +8232,7 @@ function buildShore() {
       const t = Glob.uT.value;
       g.rotation.set(Math.sin(t * 0.3) * 0.2, t * 0.06, 0);
     });
-  } // it lies in the palm, and turns
-  // Bryce furniture: hovering primitives over a flat sea
+  }
   const hov = [
     [42, 3.4, -84, 10, 0],
     [-64, 17, -104, 7, 1],
@@ -8470,8 +8268,7 @@ function buildShore() {
         0,
       );
     }
-  }); // only the two farthest still ignore the water
-  // dune planting: twisted cypress, tide-worn columns for cover
+  });
   {
     const cy = G.rev(
         G.prof([
@@ -8559,7 +8356,6 @@ function buildShore() {
     w.scatter(tuft(12, 0.85, 0.34, 0x7a6a4a, 0xffe0a0), 'grass', gl);
     w.veils.push({ x: -34, z: 58, r: 3 });
   }
-  // the stele: the only instructions, worn into stone
   {
     const cv = document.createElement('canvas');
     cv.width = 512;
@@ -8704,9 +8500,6 @@ function buildShore() {
   return w;
 }
 
-// ============================================================================
-//  1 - THE CONE ORCHARD.  Late morning that never gets later.
-// ============================================================================
 function buildOrchard() {
   const w = new World(
     'orchard',
@@ -8868,7 +8661,6 @@ function buildOrchard() {
     par: 0.78,
     y: 8,
   });
-  // the orchard proper
   const coneT = merge([
       {
         g: G.rev(
@@ -8994,7 +8786,6 @@ function buildOrchard() {
   w.scatter(Orn.leafy(coneT, 1400, 0.3, 5, 0.9), 'leaf', T[0]);
   w.scatter(w._ball, 'leaf', T[1]);
   w.scatter(Orn.leafy(spirT, 1300, 0.24, 6, 0.9), 'leaf', T[2]);
-  // painted meadow
   w.def('grass', K.LEAF, {
     B: 0xf0d860,
     Q: [1.1, 0.25, 0, 0],
@@ -9066,7 +8857,6 @@ function buildOrchard() {
   w.scatter(tuft(11, 0.72, 0.42, 0x5a6a3a, 0xf4e890), 'grass', gl, 46);
   w.def('flower', K.LEAF, { B: 0xfff0a0, Q: [3, 0.2, 0, 0], sway: 1 });
   w.scatter(bloom(0xffffff, 0xf0e0e0), 'flower', fl, 46);
-  // spiral mound with the first high eye
   {
     const [zx, zz] = zig,
       y0 = 10.5,
@@ -9089,7 +8879,7 @@ function buildOrchard() {
       xf(zx, 0, zz),
       (p) => C3(0x5a9a4a).lerp(C3(0xd89a4a), smooth(11.5, 17.5, p.y)),
     );
-    const turns = 1.35, // a stroll, not a climb
+    const turns = 1.35,
       a0 = 0.1,
       ramp = [(t) => R(t) - 1.2, (t) => R(t) + 2.0];
     w.put(
@@ -9173,7 +8963,6 @@ function buildOrchard() {
     new GoldEye(w, 1, zx, ty + 1.22, zz);
     w.top = [zx, ty, zz];
   }
-  // a shed that is larger than itself
   {
     const [sx, sz] = shed,
       y = 10;
@@ -9221,7 +9010,6 @@ function buildOrchard() {
     b(G.sph(0.28, 20, 14), xf(0, 5.16, -1.4), 'chrome', 0xffffff);
     b(G.box(2.6, 0.2, 1.1, 0.04), xf(0, 0.0, 0.4), 'marble', 0xf0e0d0);
   }
-  // windmill with mirror sails
   {
     const x = 38,
       z = -42,
@@ -9300,7 +9088,6 @@ function buildOrchard() {
     markDyn(sails);
     w.tick.push((dt) => sails.rotateZ(dt * 0.22));
   }
-  // tethered clouds, grazing
   {
     const g = once('cl', () =>
       tint(
@@ -9449,7 +9236,6 @@ function buildOrchard() {
   });
   new Mourner(w, { at: [-34, 0, 14], yaw: 1, pose: 2 });
   new Mourner(w, { at: [40, 0, -20], yaw: -1, pose: 1 });
-  // one pilgrim came this far, and no further
   new Choir(w, [[5, 0, 70, PI]], 0xc86a3a);
   flock(w, 18, {
     R: [20, 70],
@@ -9460,9 +9246,6 @@ function buildOrchard() {
   return w;
 }
 
-// ============================================================================
-//  1b - THE VITRINE.  Inside the shed: a room that remembers 1996.
-// ============================================================================
 function buildVitrine() {
   const w = new World(
     'vitrine',
@@ -9637,14 +9420,13 @@ function buildVitrine() {
     0xffffff,
     { solid: false },
   );
-  /* hung from the ceiling, like any lamp */ w.put(
+  w.put(
     G.cyl(1.4, 1.5, 3, 16),
     'stone',
     xf(9, 1.5, 8),
     0,
     { ghost: 1 },
   );
-  // partitions to hide behind
   w.put(G.box(6.5, 3.2, 0.4, 0.08), 'marble', xf(2.6, 1.6, -5.4), 0xf4e0d0);
   richWall(
     w,
@@ -9695,14 +9477,8 @@ function buildVitrine() {
   return w;
 }
 
-// ============================================================================
-//  LANE - a way through a cave for something large that must never touch it.
-//  The way is settled first.  Whatever is planted afterwards has to fit round
-//  it: smaller, shorter, somewhere else, or not at all.
-// ============================================================================
-const LANE = { under: 2.9, over: 3.6, half: 2.3 }; // room below, above and beside the keel line
+const LANE = { under: 2.9, over: 3.6, half: 2.3 };
 function solveLane(o) {
-  // o: rx, rz, floor(x,z), ceil(x,z), boxes [{x,z,hx,hz,y0,y1}], soft [{x,z,r,top}]
   const N = 96,
     RHO = Array.from({ length: 43 }, (_, i) => i - 22),
     ETA = [5.4, 6.2, 7, 7.8, 8.6],
@@ -9735,8 +9511,8 @@ function solveLane(o) {
           lo = y - LANE.under,
           hi = y + LANE.over;
         let c = Math.abs(RHO[p]) * 0.03 + e * 0.05;
-        c += Math.max(0, ground + 1.9 - lo) * 900; // rock underfoot: never
-        c += Math.max(0, hi + 0.4 - roof) * 2.5; // rock overhead can be hollowed, at a price
+        c += Math.max(0, ground + 1.9 - lo) * 900;
+        c += Math.max(0, hi + 0.4 - roof) * 2.5;
         for (const b of o.boxes)
           if (b.y1 > lo && b.y0 < hi)
             for (const [X, Z] of P)
@@ -9753,7 +9529,6 @@ function solveLane(o) {
         cost[i][p * ETA.length + e] = c;
       }
     }
-  // cheapest closed loop, one step sideways or upward at a time
   let best = 1e9,
     way = null;
   const starts = [...cost[0].keys()]
@@ -9830,7 +9605,6 @@ function solveLane(o) {
       }
       return { d: Math.sqrt(d), y };
     },
-    // largest size (1 .. least) at which a thing rooted at y0 and reaching y1 stays clear
     fit(x, z, r, y0, y1, least = 0.35, through = false) {
       for (let k = 1; k >= least - 1e-6; k -= 0.05) {
         const R = r * k,
@@ -9848,7 +9622,7 @@ function solveLane(o) {
           }
         if (ok && y1 < y0)
           for (const p of pegs)
-            if (Math.hypot(p.x - x, p.z - z) < R + 0.2) ok = false; // the cable's own hangers
+            if (Math.hypot(p.x - x, p.z - z) < R + 0.2) ok = false;
         if (ok) return k;
       }
       return 0;
@@ -9856,12 +9630,6 @@ function solveLane(o) {
   };
 }
 
-// ============================================================================
-//  ROAM - big slow things find a way round.  Before one of them takes a step the
-//  whole place is drawn as a plan of what stands at its height; a loop is
-//  walked through the gaps, then pulled smooth like a string round pegs.
-// ============================================================================
-// the nearest places to these that can be reached on foot from where you come in
 const onFoot = (w, pts) => {
   const N = w.nav,
     [sx, sz] = w.spawn;
@@ -9884,7 +9652,6 @@ const onFoot = (w, pts) => {
 };
 const Roam = {
   C: 0.4,
-  // the place is measured once: for every spot, how low the lowest thing over it hangs
   survey(w, c, half, lo) {
     const C = this.C,
       n = Math.ceil((2 * half) / C),
@@ -9897,7 +9664,6 @@ const Roam = {
     for (let j = 0; j < n; j++)
       for (let i = 0; i < n; i++)
         H[j * n + i] = T.at(x0 + (i + 0.5) * C, z0 + (j + 0.5) * C);
-    // ground too steep to creep over, or beyond the edge of the place
     for (let j = 1; j < n - 1; j++)
       for (let i = 1; i < n - 1; i++) {
         const q = j * n + i,
@@ -9974,12 +9740,10 @@ const Roam = {
     visit(w.scene);
     return { n, x0, z0, low: D };
   },
-  // everything between ankle and steeple, as a map of how far the nearest thing is
   plan(base, hi) {
     const C = this.C,
       { n, x0, z0, low } = base,
       D = low.map((h) => (h < hi ? 0 : 1e3));
-    // two sweeps turn the plan into distances
     const r2 = C * Math.SQRT2,
       at = (i, j) => (i < 0 || j < 0 || i >= n || j >= n ? 0 : D[j * n + i]);
     for (let j = 0; j < n; j++)
@@ -10019,8 +9783,6 @@ const Roam = {
     };
     return { n, x0, z0, D, clear };
   },
-  // once round the middle: a cut is made along one ray, and the way is sought
-  // from one side of the cut to the other
   round(G, c, R, need, a0) {
     const { n, x0, z0, D } = G,
       C = this.C,
@@ -10034,7 +9796,6 @@ const Roam = {
         const r = Math.hypot(X(q), Z(q));
         return D[q] >= need && r > R * 0.38 && r < R * 1.5;
       };
-    // the easiest place to begin
     let s = -1,
       best = 1e9;
     for (let r = R * 0.45; r < R * 1.4; r += C) {
@@ -10072,7 +9833,6 @@ const Roam = {
           const sq = side(q) >= 0,
             sp = side(p) >= 0;
           if (sq !== sp && ahead(q)) {
-            // over the cut: only from behind, and only close to where it began
             if (
               sp === up &&
               cost[q] > R * 2 &&
@@ -10103,7 +9863,6 @@ const Roam = {
     for (let q = end; q >= 0; q = from[q]) L.push([X(q) + c[0], Z(q) + c[1]]);
     return L.reverse();
   },
-  // even steps along a closed line
   even(L, step) {
     const n = L.length,
       S = [0];
@@ -10163,7 +9922,6 @@ const Roam = {
     out[1] = lerp(a[1], b[1], t);
     return out;
   },
-  // where a long body lies when its middle is at s: nose and tail both on the line
   pose(way, s, k, out) {
     const a = this.at(way, s - k, _ra),
       b = this.at(way, s + k, _rb),
@@ -10175,7 +9933,6 @@ const Roam = {
     out.dz = (b[1] - a[1]) / l;
     return out;
   },
-  // the tightest squeeze on the whole round
   slack(G, way, spine, k) {
     let low = 1e9;
     const p = {};
@@ -10186,7 +9943,6 @@ const Roam = {
     }
     return low;
   },
-  // o: c, R, half width, tall, spine offsets, reach.  A smaller body is the last resort.
   solve(w, o) {
     let rest = null;
     const base = this.survey(w, o.c, o.R * 1.55, 0.3);
@@ -10209,7 +9965,6 @@ const Roam = {
           if (way.slack > 0.15) return way;
         }
       if (!rest) {
-        // no way round at any size: it keeps to the widest open spot it can see
         let q = 0;
         for (let i = 0; i < G.D.length; i++) if (G.D[i] > G.D[q]) q = i;
         rest = {
@@ -10225,13 +9980,7 @@ const _ra = [0, 0],
   _rb = [0, 0],
   _rc = [0, 0];
 
-// ============================================================================
-//  THE CLOCK OVER THE WALL - it has been there long enough to take the wall's shape.
-//  What is under it is measured first; the clock is then laid along that outline,
-//  over the back edge, across the top and down over every moulding of the front.
-// ============================================================================
 const OldClock = {
-  // points of everything solid-looking in a slice across a wall that runs along x
   slice(w, x0, half, z0, reach, y0, y1) {
     const cells = new Map(),
       A = v3(),
@@ -10289,10 +10038,7 @@ const OldClock = {
       }
     return [...cells.values()];
   },
-  // the way a heavy soft sheet lies over that slice: [z, y] from the back, over, to the front
   lie(pts, z0, back, front, off) {
-    // Feelers go out from inside the wall: level ones down each side, a fan of them
-    // over the top.  Each stops where a sheet this thick would come to rest.
     const top = Math.max(...pts.map((p) => p[1])),
       cy = top - 0.24,
       feel = (oz, oy, dz, dy) => {
@@ -10315,14 +10061,12 @@ const OldClock = {
     for (let y = cy - 0.02; y > cy - front; y -= 0.02) ray.push([y, 1, 0]);
     const rest = ray.map(([y, dz, dy]) => feel(z0, y, dz, dy)),
       R = rest.slice();
-    // it is too stiff to follow every little hollow, and never sinks into what is there
     const spot = (i) => [
       z0 + ray[i][1] * R[i],
       ray[i][0] + ray[i][2] * R[i],
     ];
     for (let it = 0; it < 30; it++)
       for (let i = 1; i < R.length - 1; i++) {
-        // pulled straight between its neighbours, unless something holds it out
         const A = spot(i - 1),
           B = spot(i + 1),
           [y, dz, dy] = ray[i],
@@ -10383,12 +10127,10 @@ const OldClock = {
       [0.45, 1, -0.45, -1],
     ],
   },
-  // the clock laid flat: 12 is toward -z, the dial faces up
   flat(seed) {
     const r = rng(seed),
       P = [],
       R = 1.0;
-    // enamel gone the colour of old teeth, browner to the edge, chipped to the iron
     const enamel = (p) => {
       const q = Math.hypot(p.x, p.z) / R;
       if (p.y < 0) return C3(0x4a3828);
@@ -10399,7 +10141,6 @@ const OldClock = {
           .lerp(C3(0xb08a54), clamp(smooth(0.42, 0.72, a) * 0.75))
           .lerp(C3(0x7a5230), smooth(0.7, 1.02, q + (b - 0.5) * 0.35) * 0.75)
           .lerp(C3(0x8a6a48), smooth(0.56, 0.7, c) * 0.4);
-      // water has run down it from the numerals
       col.lerp(
         C3(0x6a4a34),
         smooth(0.6, 0.72, n2(p.x * 9 + 2, p.z * 0.9)) *
@@ -10430,7 +10171,6 @@ const OldClock = {
       ),
       c: enamel,
     });
-    // cracks from two old knocks
     for (const [x, z, n] of [
       [0.52, 0.1, 5],
       [-0.4, -0.45, 4],
@@ -10453,7 +10193,6 @@ const OldClock = {
             c: 0x2a1a12,
           });
       }
-    // worn numerals, a stroke missing here and there
     const ink = (p) =>
       C3(0x20141a).lerp(
         C3(0x8a6a4a),
@@ -10505,7 +10244,6 @@ const OldClock = {
           m: mul(xf(0, 0.031, 0, 0, (i / 60) * TAU), xf(0, 0, -0.93)),
           c: ink,
         });
-    // hands of blued steel, rusted, not quite straight any more
     const steel = (p) =>
       C3(0x1c2030).lerp(C3(0x7a3e1e), smooth(0.45, 0.6, fbm3(p.x * 8, 7, p.z * 8)));
     for (const [a, l, q] of [
@@ -10543,7 +10281,6 @@ const OldClock = {
     }
     const dial = merge(P),
       B = [];
-    // the case: a dented bezel in two steps, a crown and its bow
     const brass = (p) =>
       C3(0xb08a4a)
         .lerp(C3(0x5a4426), smooth(0.38, 0.62, fbm3(p.x * 4, p.y * 9, p.z * 4)))
@@ -10590,7 +10327,6 @@ const OldClock = {
     const pts = this.slice(w, o.x, 1.15, o.z, 0.9, o.y - 2.1, o.y + 0.5);
     if (pts.length < 20) return null;
     const { P, N, step, top } = this.lie(pts, o.z, 0.9, 2.0, 0.052),
-      // the lip is where it turns to go down; the middle hangs a little below that
       lip = N.findIndex((n, i) => i > P.length * 0.25 && n[0] > 0.75) * step,
       mid = lip + 0.2,
       at = (s, q) => {
@@ -10611,7 +10347,6 @@ const OldClock = {
             h = p.getY(i),
             v = p.getZ(i),
             f = Math.max(0, v),
-            // its own weight has drawn the hanging part out, unevenly
             s =
               mid +
               v +
@@ -10637,9 +10372,6 @@ const OldClock = {
   },
 };
 
-// ============================================================================
-//  2 - THE BELL.  A cathedral grown inside a struck note.
-// ============================================================================
 function buildBell() {
   const w = new World(
     'bell',
@@ -10667,7 +10399,6 @@ function buildBell() {
   w.def('mviol', K.MARBLE, { B: 0x2a1a50, Q: [0.22, 9, 0.9, 0] });
   const pol = (a, r) => [Math.cos(a) * r, Math.sin(a) * r],
     D = PI / 180;
-  // floor with one bite taken out of it for the oculus
   const oc = pol(250 * D, 21.5);
   {
     const P = [],
@@ -10707,7 +10438,6 @@ function buildBell() {
       }
     w.put(mk(P), 'floor', null, 0xf2dfd0);
   }
-  // landing pool
   w.put(G.sector(4.6, 5.6, 0, TAU, 60, 0.32, 0.95), 'marble', null, 0xe8b89a);
   w.put(G.sector(5.6, 6.2, 0, TAU, 60, 0.16, 0.4), 'marble', null, 0xf4e4d4);
   w.put(G.disc(4.8, 48).translate(0, -0.5, 0), 'gold', null, 0xffffff);
@@ -10720,7 +10450,6 @@ function buildBell() {
     m.renderOrder = 5;
     w.scene.add(m);
   }
-  // shell of the bell
   const prof = G.prof([
     [27, -0.4],
     [27, 6],
@@ -10763,7 +10492,6 @@ function buildBell() {
       0xffffff,
       { solid: false },
     );
-  // columns, arches, inner gallery
   for (let i = 0; i < 12; i++) {
     const a = ((i + 0.5) / 12) * TAU,
       [x, z] = pol(a, 18.6);
@@ -10874,7 +10602,6 @@ function buildBell() {
   rail(19.4, 0, TAU, 12);
   rail(23.1, 32 * D, 170 * D, (t) => 0.02 + (11.98 * (12 + 138 * t)) / 202);
   rail(22.8, 172 * D, 214 * D, 12);
-  // blinds on the gallery, pews below
   for (const d of [250, 282, 322, 352, 384, 416, 446, 476]) {
     const [x, z] = pol(d * D, d % 4 ? 24.6 : 21.4);
     w.put(
@@ -10925,7 +10652,6 @@ function buildBell() {
     );
     new GoldEye(w, 3, x, 13.4, z);
   }
-  // pendulum bells: the room keeps time
   w.def('beamw', K.BEAM, { B: 0xffb070, Q: [0.16, 0, 0, 0] });
   const bell = G.rev(
     G.prof([
@@ -11128,9 +10854,6 @@ function buildBell() {
   return w;
 }
 
-// ============================================================================
-//  3 - STRATA.  A canyon where the drawings hunt.
-// ============================================================================
 function buildCanyon() {
   const w = new World(
     'canyon',
@@ -11167,7 +10890,7 @@ function buildCanyon() {
     fy = (z) => lerp(-4, 12, clamp((z + 88) / 176)),
     geo = [cx(-34) - 14, -34],
     ledge = [cx(22) + 17.5, 22],
-    lookout = 8.55; // how high the stair round the hoodoo goes
+    lookout = 8.55;
   w.terrain = new Terrain(250, 230, (x, z) => {
     const d = Math.abs(x - cx(z)),
       n = (fbm2(x * 0.05, z * 0.05, 4) - 0.5) * 9,
@@ -11181,7 +10904,6 @@ function buildCanyon() {
       fy(z) +
       (n2(x * 0.3, z * 0.3) - 0.5) * 0.5;
     h = flat(h, x, z, geo[0], geo[1], 7.5, fy(-34), 3);
-    // a cleft in the cliff for the bridge to come through
     h = lerp(
       h,
       Math.min(h, fy(22) + lookout - 1),
@@ -11244,7 +10966,6 @@ function buildCanyon() {
     par: 0.88,
     y: 0,
   });
-  // natural spans thrown across the gap
   for (const [z, k] of [
     [56, 1],
     [-8, 2],
@@ -11275,7 +10996,6 @@ function buildCanyon() {
       (p) => pal[(Math.floor(p.y * 0.7) + 60) % 6],
     );
   }
-  // hoodoo with a stair wound around it, and a bridge to the ledge
   {
     const z = 22,
       x = cx(z) + 4.6,
@@ -11407,7 +11127,6 @@ function buildCanyon() {
     );
     new GoldEye(w, 4, ledge[0] + 2, y + H + 1.2, z);
   }
-  // geode
   {
     const y = fy(geo[1]),
       R = 6;
@@ -11468,7 +11187,6 @@ function buildCanyon() {
     );
     new GoldEye(w, 5, geo[0] - 1.4, y + 1.4, geo[1]);
   }
-  // cover, and rocks that have let go
   {
     const r = rng(21),
       boulders = [];
@@ -11508,7 +11226,7 @@ function buildCanyon() {
         c: pal[i % 6].getHex(),
       });
     }
-    bobbers(w, tint(G.rock(1, 2, 0.42, 18, 0.75)), 'stone', L, 0.8); // six have let go; the rest are only balanced
+    bobbers(w, tint(G.rock(1, 2, 0.42, 18, 0.75)), 'stone', L, 0.8);
     for (let i = 0; i < 20; i++) {
       const z = r.r(-84, 84),
         sd = i % 2 ? 1 : -1,
@@ -11549,7 +11267,6 @@ function buildCanyon() {
       sway: 1,
       side: THREE.DoubleSide,
     });
-    // grass roots in the sand of the floor: not on the walls, a ledge or a stone
     const slope = v3(),
       sandy = (x, z) => {
         if (w.terrain.at(x, z) - fy(z) > 0.6) return false;
@@ -11650,9 +11367,6 @@ function buildCanyon() {
   return w;
 }
 
-// ============================================================================
-//  4 - HOTEL ERGOSPHERE.  Three corridors, joined wrongly.
-// ============================================================================
 function buildHotel() {
   const w = new World(
     'hotel',
@@ -11745,7 +11459,6 @@ function buildHotel() {
       w.put(h, mt, null, c, o);
     };
     v.wob = wob;
-    // wall from a to b with holes; faces (-dz,dx)
     const wall = (
       ax,
       az,
@@ -12019,7 +11732,6 @@ function buildHotel() {
           sconce(W4, t + 2 + (k === 2 && i === 0 ? 3 : 0));
       }
     }
-    // cover: planters, trolleys, settees
     const pl = rng(40 + k);
     for (const [x, z, s] of [
       [-1.25, -7, 0],
@@ -12130,7 +11842,6 @@ function buildHotel() {
       }
     }
   });
-  // joints.  forward goes on; back does not go back.
   const A = [0, 70, 140],
     y = [0, -3.2, 0],
     loop = (id, to, k, end) =>
@@ -12180,7 +11891,6 @@ function buildHotel() {
     }),
     0x2a0a3a,
   );
-  // the ballroom behind corridor C
   {
     const X = 140,
       x0 = X + 2,
@@ -12483,9 +12193,6 @@ function buildHotel() {
   return w;
 }
 
-// ============================================================================
-//  5 - THE GLASS CAVERN.  Something here is blind and patient.
-// ============================================================================
 function buildGlass() {
   const w = new World(
     'glass',
@@ -12570,7 +12277,6 @@ function buildGlass() {
       w.mat('cavefl'),
     ),
   );
-  // what grows here, and how big it would like to be
   const MUSH = [
     [-10, 28, 1.3, 0],
     [12, 24, 1.0, 1],
@@ -12585,7 +12291,6 @@ function buildGlass() {
     [9, 4, 0.9, 1],
     [42, -14, 1.5, 2],
   ];
-  // the ferryman's way comes first: round the nave, the bridge, the doors and the light
   const fixed = [
     { x: 20, z: -42, hx: 3.7, hz: 3.7, y0: -9, y1: 30 },
     { x: 0, z: 56.5, hx: 3.2, hz: 3, y0: -9, y1: 6 },
@@ -12620,7 +12325,6 @@ function buildGlass() {
     })),
   }));
   w.mush = {};
-  // stalactites may hang anywhere except over a path: seven metres stay clear
   const ceil = new Terrain(156, 130, (x, z) => {
     let near = Math.hypot(x, z - 56) - 2;
     for (const way of [pathP, p2, p3, [isl, [22, 11]]])
@@ -12733,7 +12437,6 @@ function buildGlass() {
     }
     if (up && i % 5 === 0) w.light(x, y + 3, z, c, 4.5, 0.06);
   }
-  // cathedral mushrooms
   const cap = G.rev(
       G.prof([
         [0.3, 0.55],
@@ -12850,7 +12553,6 @@ function buildGlass() {
       0x6a5ab0,
     );
   }
-  // the glass bridge
   {
     const a = [10, 9.6],
       b = [33.4, 11.7],
@@ -12912,7 +12614,6 @@ function buildGlass() {
     );
     new GoldEye(w, 7, isl[0] + 1, 2.1, isl[1]);
   }
-  // rising light under the ceiling door
   {
     const m = w.obj(
       tint(
@@ -12943,7 +12644,6 @@ function buildGlass() {
       );
     }
   }
-  // jellies
   {
     const j = merge([
       {
@@ -12983,7 +12683,6 @@ function buildGlass() {
         z = r.r(-46, 46);
       L.push({ x, y: r.r(6, 10.5), z, s: r.r(0.5, 1.3), c: r.pick(cols) });
     }
-    // jellies drift, so each needs room for its whole drift
     const loose = (q) =>
       lane.fit(
         q.x,
@@ -13124,9 +12823,6 @@ function buildGlass() {
   return w;
 }
 
-// ============================================================================
-//  6 - IRIS.  The bottom, which is the sky.
-// ============================================================================
 function buildIris() {
   const w = new World(
     'iris',
@@ -13250,7 +12946,6 @@ function buildIris() {
   stairs(w, 'marble', 0, -2.94, -45, 0, -6.94, -56, 3.2, cs);
   stairs(w, 'marble', 9, -2.94, -36, 31.6, 6.56, -36, 2.8, cs);
   stairs(w, 'marble', -16.5, 0.04, -5.5, -25, 2.06, -8.4, 2.4, cs);
-  // colonnades: the only thing the moon cannot look through
   const rr = rng(6);
   for (let i = 0; i < 14; i++) {
     const a = (i / 14) * TAU + 0.11;
@@ -13303,7 +12998,6 @@ function buildIris() {
   wallC(-4.2, -7, -68, 0.3, 4);
   wallC(4.8, -7, -62.5, -0.15, 3.6);
   wallC(36, 6.5, -39.4, 0.1, 3.2);
-  // the hand that holds the eye up
   {
     const m = xf(40.4, 5.2, -36, -0.12, -PI / 2, 0, 24);
     w.def('flesh', K.STONE, { B: 0x5a2a4a, Q: [0.5, 1.2, 0.3, 1.2] });
@@ -13327,7 +13021,6 @@ function buildIris() {
     );
     new GoldEye(w, 8, e[0], 7.82, e[2]);
   }
-  // furniture of the void
   const thing = (g, mt, c, x, y, z, s, vx, vy) => {
     const m = w.obj(g, mt, c);
     m.position.set(x, y, z);
@@ -13488,7 +13181,6 @@ function buildIris() {
   w.finish();
   w.spawn = [0, 12, 0];
   w.wrap = { y: -48, to: [0, 62, 1] };
-  // the moon: opens, looks for you, closes
   w.moon = { dir: v3(0, 0.42, -1).normalize(), lid: 1, t: 0 };
   w.tick.push((dt, G0) => {
     const m = w.moon;
@@ -13589,11 +13281,7 @@ function linkAll() {
   Inside.link();
 }
 
-// ============================================================================
-//  EXTRA ANATOMY - things that make each place stranger
-// ============================================================================
 Frames.gilt = (w, p) => {
-  // a painting's frame, thick with leaves
   const W = p.w / 2,
     H = p.h / 2,
     L = (g, mt, m, c = 0xffffff, o) => w.put(g, mt, mul(p.m, m), c, o);
@@ -13703,10 +13391,8 @@ function gear(r, n, th, hole = 0.3) {
   }).translate(0, 0, -th / 2);
 }
 
-// Eyes that open only at the edge of your vision and shut when faced.
 class Gaze {
   constructor(w, list) {
-    // {p:V3, s, n:V3 outward}
     this.w = w;
     this.l = list.map((o, i) => ({
       ...o,
@@ -13782,7 +13468,6 @@ const _z1 = v3(),
   _q2 = new Q4(),
   _m2 = new M4();
 
-// A whale the size of a parish, with the parish still on it.
 class Leviathan {
   constructor(w, o) {
     this.o = o;
@@ -13970,7 +13655,6 @@ class Leviathan {
   }
 }
 
-// the lampshade nurse: six legs that find the stairs for themselves -----------
 class Spindle extends Ent {
   constructor(w, o) {
     super(w, {
@@ -14064,7 +13748,6 @@ class Spindle extends Ent {
     this.eye.scale.setScalar(0.14);
     this.pet = w.obj(Parts.petals(), 'petalS', undefined, this.hd);
     this.pet.position.z = -0.04;
-    // a mobile of small sleeping masks hangs beneath
     this.mob = new THREE.Group();
     this.b.add(this.mob);
     for (let i = 0; i < 5; i++) {
@@ -14195,7 +13878,6 @@ class Spindle extends Ent {
     });
   }
 }
-// the snail that carries a chapel, on a slow round
 class Snail {
   constructor(w, o) {
     this.w = w;
@@ -14296,7 +13978,6 @@ class Snail {
     markDyn(g);
     this.d = 0;
     this.p = { x: 0, z: 0, dx: 0, dz: 1 };
-    // once the place is complete it looks for a way round everything in it
     (w.sealed || (w.sealed = [])).push(() => {
       this.way = Roam.solve(w, {
         c: o.c,
@@ -14310,7 +13991,6 @@ class Snail {
       this.up(0);
     });
   }
-  // somebody standing right in front of it?  It is in no hurry.
   waits(p, S0) {
     for (const e of this.w.ents) {
       if (e.gone) continue;
@@ -14349,7 +14029,6 @@ class Snail {
         y0: g.position.y - 0.5,
         y1: g.position.y + 5 * S0,
       });
-      // whoever walks into its side is eased along it
       for (const e of this.w.ents) {
         if (e.gone || e.fly || e instanceof Mourner) continue;
         const ex = e.pos.x - b.x,
@@ -14372,7 +14051,6 @@ class Snail {
       S0 * (1 - 0.05 * Math.sin(t * 1.3)),
       S0 * (1 + 0.08 * Math.sin(t * 1.3)),
     );
-    // its eyes wander, each on its own, over whatever a snail thinks about
     const q = Math.floor(t * 12) / 12;
     this.e.forEach((e, i) =>
       e.rotation.set(
@@ -14383,7 +14061,6 @@ class Snail {
     );
   }
 }
-// a drooping clock, after a certain Catalan
 const softClock = (s, droop, c = 0xf4e4c8) => {
   const P = [];
   const bend = (g) => {
@@ -14521,9 +14198,6 @@ const faceRelief = () =>
     ),
   );
 
-// ============================================================================
-//  PER-WORLD EXTRAS - run just before each world is sealed
-// ============================================================================
 const Extra = {
   shore(w) {
     const T = w.terrain,
@@ -14567,7 +14241,6 @@ const Extra = {
         0x8a4a3a,
       );
     }
-    // the ribs of something that also tried to leave
     for (let i = 0; i < 9; i++) {
       const z = 58 + i * 2.3,
         x = 33 + Math.sin(i * 0.5) * 1.2,
@@ -14596,7 +14269,6 @@ const Extra = {
         0xe8c8b0,
       );
     }
-    // a stair that gave up halfway, rising from the water
     for (let i = 0; i < 26; i++) {
       const a = i * 0.24,
         R = 6.5;
@@ -14637,7 +14309,6 @@ const Extra = {
           0xc88a9a,
         );
     }
-    // a lighthouse for nobody
     {
       const x = -84,
         z = -56,
@@ -14708,7 +14379,6 @@ const Extra = {
         0xffffff,
         { solid: false },
       );
-      // a proper lamp: a flame in a ribbed glass drum
       const e = w.obj(
         merge([
           { g: G.cyl(0.95, 0.95, 1.7, 24) },
@@ -14741,7 +14411,6 @@ const Extra = {
         );
       });
     }
-    // soft clocks over whatever would hold them
     [
       [-30, 66.7, 62, 1.2, 1],
       [-38.3, 63, 54, 1, 2.4],
@@ -14758,7 +14427,6 @@ const Extra = {
         });
         return;
       }
-      // the one on the stele goes thin where it hangs over the first letter
       const at = v3(-0.373, 1.16, 0.3).applyMatrix4(
           xf(3.6, T.at(3.6, 70) + 1.38, 70, -0.06, -0.42),
         ),
@@ -14767,14 +14435,12 @@ const Extra = {
           w.own('skin', { fade: [at.x, at.y, at.z, 0.4], fadeTo: 0.3 }),
         );
       m.applyMatrix4(xf(x, y, z, 0, ry));
-      // measured from the clock's own middle, so left and right thin out alike
       at.applyMatrix4(xf(x, y, z, 0, ry).invert());
       m.material.uniforms.uFade.value.set(Math.abs(at.x), at.y, at.z, 0.4);
       w.thinClock = m;
       m.renderOrder = 2;
       m.userData.dyn = 1;
     });
-    // sea organ
     for (let i = 0; i < 15; i++) {
       const a = -2.2 + i * 0.1,
         R = 47 + (i % 2) * 1.4,
@@ -14836,7 +14502,6 @@ const Extra = {
         0x8a3a3a,
       );
     }
-    // the tea party nobody was asked to leave
     {
       const x = -18,
         z = -14,
@@ -14989,10 +14654,7 @@ const Extra = {
           { solid: false },
         );
     }
-    // sundial with nothing to cast it
     {
-      // it leans with the hill, and a little more, toward whoever comes along the path;
-      // and it stands proud of the ground all the way round
       const x = 26,
         z = 42,
         gx = (T.at(x + 5, z) - T.at(x - 5, z)) / 10,
@@ -15054,7 +14716,6 @@ const Extra = {
         0xffc890,
       );
     }
-    // hedge fragments of a maze that wandered off
     {
       const rr = rng(77);
       for (const [x, z, ry, l] of [
@@ -15133,7 +14794,7 @@ const Extra = {
     }
   },
   bell(w) {
-    const D = PI / 180; // a second congregation, walking under the gallery floor
+    const D = PI / 180;
     {
       const g = once('pilgrimAll', () =>
           merge([
@@ -15192,7 +14853,6 @@ const Extra = {
         im.instanceMatrix.needsUpdate = true;
       });
     }
-    // the organ
     {
       const a = 120 * D,
         R = 24.9,
@@ -15234,7 +14894,6 @@ const Extra = {
           { solid: false },
         );
     }
-    // banners, candles
     w.def('banner', K.CLOTH, {
       B: 0xf0c060,
       Q: [2.2, 6, 0.8, 0],
@@ -15288,9 +14947,7 @@ const Extra = {
       Frames.casing(w, p, 0x2a4a5a);
       w.put(gear(1.7, 18, 0.3), 'gold', mul(p.m, xf(0, 2.9, -0.3)), 0xffffff);
     }
-    // colossal faces half freed from the rock
-    // [where along, which side, size, own colour, how far it stands out]
-    const dice = [0, 1, 2, 3, 4].map(() => (r() * 3) | 0); // (the rest falls as before)
+    const dice = [0, 1, 2, 3, 4].map(() => (r() * 3) | 0);
     for (const [z, s, sc, own, proud = 0] of [
       [34, 1, 2.9, 0xffd69c, 0.7],
       [-48, 1, 2.9],
@@ -15315,13 +14972,11 @@ const Extra = {
             xf(x + s * 0.6, fy(z) + 6 + sc, z, -0.12, (-s * PI) / 2, 0, sc),
           ),
           n: v3(-s, -0.1, 0).normalize(),
-          s: 0.23 * sc, // down in the socket, not stuck on the cheek
+          s: 0.23 * sc,
           c: 0xc87a5a,
         });
     }
     new Gaze(w, w.gz);
-    // cliff houses, no larger than hands, all lit.  Each has a piece of open cliff to
-    // itself: none is wedged into a face, an arch, a pile of stones or a neighbour
     const homes = [];
     for (let i = 0; i < 70; i++) {
       const z = r.r(-84, 84),
@@ -15354,7 +15009,6 @@ const Extra = {
       )
         continue;
       homes.push([x, z, q]);
-      // the walls go down into the slope, so the low side never hangs in the air
       w.put(
         G.box(q, h + 1.4, q, 0.05),
         'stone',
@@ -15379,7 +15033,6 @@ const Extra = {
       );
     }
     w.homes = homes;
-    // prayer flags strung between rims
     for (const z of [66, 46, 12, -16, -40, -66]) {
       const x = cx(z),
         y = fy(z) + 13,
@@ -15433,7 +15086,6 @@ const Extra = {
 
   },
   hotel(w) {
-    // reception: a desk, a bell, keys to rooms that are elsewhere
     const X = 9,
       Z = -35.0;
     w.put(G.box(3.4, 1.15, 0.8, 0.08), 'marble', xf(X, 0.57, Z), 0x7a2a3a);
@@ -15471,7 +15123,6 @@ const Extra = {
         { solid: false },
       );
     }
-    // luggage that has waited
     const r = rng(14);
     for (const [x, z, y] of [
       [1.2, -29, 0],
@@ -15501,7 +15152,6 @@ const Extra = {
           { solid: false },
         );
       }
-    // ceiling fans; fish that never found the sea
     for (const [x, y, z] of [
       [0, 3.52, -9],
       [0, 3.52, -25],
@@ -15623,7 +15273,7 @@ const Extra = {
   },
   glass(w) {
     const T = w.terrain,
-      r = rng(33); // the nave: a skeleton you walk through
+      r = rng(33);
     for (let i = 0; i < 13; i++) {
       const z = 46 - i * 2.5,
         t = i / 12,
@@ -15662,7 +15312,6 @@ const Extra = {
         { solid: false },
       );
     }
-    // coral pipes
     const R = [];
     for (let i = 0; i < 34; i++) {
       const x = r.r(-54, 54),
@@ -15711,7 +15360,6 @@ const Extra = {
         );
       }
     }
-    // the ferryman, who has no river
     {
       const g = new THREE.Group();
       const boat = once('boat', () =>
@@ -15835,7 +15483,6 @@ const Extra = {
           { solid: false },
         );
         for (const p of w.lane.pegs) {
-          // held from the side, so that the wheel can go by
           const H = p.y + 3.2,
             k = w.lane.pegs.indexOf(p) / w.lane.pegs.length,
             t = w.lane.curve.getTangentAt(k),
@@ -15862,7 +15509,7 @@ const Extra = {
             { solid: false },
           );
         }
-      } // no river, so a cable: the boat hangs from a trolley line
+      }
       const oar = w.obj(
         once('oar', () =>
           merge([
@@ -15889,7 +15536,6 @@ const Extra = {
           Math.atan2(_z1.x, _z1.z),
           Math.sin(t * 0.45) * 0.012,
         );
-        // it swings from the wheel, and the wheel stays on the line
         _z2.set(0, 3.2, 0).applyEuler(g.rotation);
         g.position.sub(_z2).y += 3.2;
         lt.p.set(g.position.x, g.position.y + 2, g.position.z);
@@ -15934,7 +15580,6 @@ const Extra = {
     }
   },
   iris(w) {
-    // chessmen for a board that has been mislaid
     const man = [
       G.prof([
         [0.62, 0],
@@ -15993,7 +15638,6 @@ const Extra = {
         i % 2 ? 0x3a1a4a : 0xffe0d8,
       ),
     );
-    // Penrose loop: four flights, each only ever going up
     {
       const c = [-34, 16, -52];
       let y = 0;
@@ -16017,7 +15661,6 @@ const Extra = {
           );
         }
     }
-    // a ring of numerals turning the wrong way; ladders; tears that fall upward
     {
       const g = new THREE.Group();
       for (let i = 0; i < 12; i++) {
@@ -16134,9 +15777,6 @@ const Extra = {
   },
 };
 
-// ============================================================================
-//  3b - THE WORKS.  Inside the windmill: down, around, down.
-// ============================================================================
 function buildWorks() {
   const w = new World(
     'works',
@@ -16201,7 +15841,6 @@ function buildWorks() {
     null,
     0xf0d0b0,
   );
-  // posts well apart and a rail at chest height, so there is room to get under it
   for (let i = 1; i <= 37; i++) {
     const t = i / 37,
       [x, z] = pol(lerp(a0, a1, t), 15.2);
@@ -16230,7 +15869,7 @@ function buildWorks() {
   );
   for (let i = 0; i < 20; i++) {
     const t = (i + 0.5) / 20;
-    if (i % 5 === 2 || t > 0.34) continue; // only along the foot of the climb
+    if (i % 5 === 2 || t > 0.34) continue;
     const [x, z] = pol(lerp(a0, a1, t), 16.1);
     w.put(
       G.box(0.4, 1.7, 1.7, 0.08),
@@ -16239,7 +15878,6 @@ function buildWorks() {
       i % 2 ? 0x7a3a3a : 0x3a5a6a,
     );
   }
-  // under the handrail and down the middle: the quick way out, if you duck
   w.rail = {
     r: 15.2,
     edge: 15,
@@ -16249,7 +15887,6 @@ function buildWorks() {
     n: 37,
     y: (t) => 0.03 + (top - 0.03) * t,
   };
-  // gears that mesh with nothing, and with you
   const GR = [];
   const NG = { solid: false },
     addG = (r, n, th, x, y, z, rx, ry, v, mt, c) => {
@@ -16301,7 +15938,6 @@ function buildWorks() {
     solid: false,
   });
   w.gears = GR;
-  // clocks that disagree
   for (const [a, y, r, v] of [
     [0.2, 9, 2.6, 0.5],
     [2.3, 15, 3.2, -0.9],
@@ -16345,7 +15981,6 @@ function buildWorks() {
       solid: false,
     });
   }
-  // hourglasses; pipes; the great pendulum
   const hg = G.rev(
     G.prof([
       [0.75, 0],
@@ -16446,7 +16081,6 @@ function buildWorks() {
       g.rotation.z = Math.cos(t * 0.8) * 0.12;
     });
   }
-  // the sleeper at the bottom.  Its tongue is a carpet.
   {
     const f = (x, y, z) => {
       let d = S.ell(x, y - 4.9, z, 4.9, 6.2, 4.9);
@@ -16626,12 +16260,8 @@ function buildWorks() {
 }
 BUILD.splice(4, 0, buildWorks);
 
-// ============================================================================
-//  CARVING PASS - ornament applied to the architecture of every place
-// ============================================================================
 const ENT = { Watcher, Mourner, Concierge, Drifter, Spindle };
 {
-  // door frames: keep the bones, add the carving
   const base = { ...Frames },
     NS = { solid: false };
   Frames.classic = (w, p, c, c2, mat = 'marble') => {
@@ -16874,7 +16504,6 @@ const hedge = (l, h, d, seed = 1) =>
     ),
   );
 {
-  // extend the per-world extras with architectural detail
   const E = { ...Extra },
     NS = { solid: false },
     D = PI / 180;
@@ -16946,7 +16575,7 @@ const hedge = (l, h, d, seed = 1) =>
           'gold',
           mul(xf(p.x, p.y, p.z), xf(0, 0, 0, 0, (k / 5) * TAU)),
         );
-    }); // claws, as on a ring, for a stone the size of a skull
+    });
     for (let i = 0; i < 23; i++)
       if (i % 3 === 1) {
         const z = 60 - i * 2.62;
@@ -17009,7 +16638,6 @@ const hedge = (l, h, d, seed = 1) =>
         0xe8c8b8,
       );
     }
-    // offerings left at the causeway's mouth
     for (let i = 0; i < 26; i++) {
       const x = r.r(3, 7) * (i % 2 ? 1 : -1),
         z = r.r(57, 62),
@@ -17054,7 +16682,6 @@ const hedge = (l, h, d, seed = 1) =>
         0xf08a9a,
       );
     }
-    // roots, mushrooms, stones and fallen fruit along the path edge
     const r = rng(19);
     for (let i = 0; i < 150; i++) {
       const x = r.r(-60, 60),
@@ -17369,7 +16996,6 @@ const hedge = (l, h, d, seed = 1) =>
         mul(xf(0, 0.33, 0, 0, a), xf(0, 0, 5.02, -PI / 2)),
       );
     }
-    // tracery in the tall windows
     for (let i = 0; i < 12; i++) {
       const am = ((i + 1) / 12) * TAU,
         M = xf(
@@ -17391,7 +17017,6 @@ const hedge = (l, h, d, seed = 1) =>
     }
   });
   add('canyon', (w) => {
-    // a treasury cut into the cliff around the door to the Works
     const p = Portals.c_works,
       M = mul(p.m, xf(0, -1.5, -0.75)),
       P = (g, mt, m, c = 0xf0b890, o = NS) => w.put(g, mt, mul(M, m), c, o);
@@ -17642,10 +17267,6 @@ const hedge = (l, h, d, seed = 1) =>
   });
 }
 
-// ============================================================================
-//  MOTION - the animator's desk.  Everything is keyed in poses, held, broken
-//  down with eases, then exposed on twos.  Springs supply drag and settle.
-// ============================================================================
 class Spring {
   constructor(k = 90, d = 9, v = 0) {
     this.k = k;
@@ -17696,7 +17317,6 @@ const Ease = {
   hold: () => 0,
   lin: (t) => t,
 };
-// track: [[time, value, ease-into], ...]
 const key = (tr, t) => {
   if (t <= tr[0][0]) return tr[0][1];
   for (let i = 1; i < tr.length; i++)
@@ -17711,7 +17331,6 @@ const key = (tr, t) => {
   return tr[tr.length - 1][1];
 };
 
-// ---- exposure sheets for the keepers.  bx/bz: bend, sq: stretch, y/p/r: head, L/R: hands
 const ACTS = {
   tend: {
     len: 6.2,
@@ -17951,7 +17570,6 @@ const ACTS = {
   },
 };
 const ACT_NAMES = Object.keys(ACTS);
-// alert take: squash down, hang, explode upward past the pose, settle, tremble
 const TAKE = {
   sq: [
     [0, 0],
@@ -17988,7 +17606,6 @@ const TAKE = {
   ],
 };
 
-// stop-motion replacement hands: a tray of sculpts, swapped per drawing
 const HandTray = (long, col) =>
   once(['tray', long, col].join(), () =>
     [-0.1, 0.08, 0.22, 0.42, 0.62].map((c) =>
@@ -18087,7 +17704,6 @@ Watcher.prototype.pose = function (t, dt) {
     Lh = v3(-0.2, 1.32 + 0.04 * Math.sin(t * 1.25 + 0.6), 0.36),
     Rh = v3(0.2, 1.32 + 0.04 * Math.sin(t * 1.25), 0.36),
     tray = 2;
-  // idle business: choose an act, play it, blend it out if life intervenes
   if (st === 'calm' && this.vel < 0.1 && !G2) {
     this.rest -= dt;
     if (!this.act && this.rest < 0 && this.near > 5) {
@@ -18123,7 +17739,6 @@ Watcher.prototype.pose = function (t, dt) {
       tray = Math.sin(k * 5) > 0.2 ? 3 : 1;
     }
   }
-  // locomotion: contact, down, pass, up - the robe carries the weight
   if (this.vel > 0.1) {
     const f = this.gait * (hot ? 1.5 : 2.3),
       run = hot ? 1 : 0;
@@ -18209,7 +17824,6 @@ Watcher.prototype.pose = function (t, dt) {
     tray = 2;
     hp = 0.1;
   }
-  // drag: acceleration and turning tip the body, the head arrives late, the halo later still
   const acc = clamp((this.vel - this.pv) / dt, -30, 30);
   this.pv = this.vel;
   const turn = angDiff(this.pyaw, this.yaw) / dt;
@@ -18356,9 +17970,7 @@ Watcher.prototype.pose = function (t, dt) {
   }
 };
 
-// ---- mourners: eight tableaux, never seen changing ---------------------------
 const TABLEAUX = [
-  // left hand, right hand, lean x, lean z, head pitch, tray, gestures
   [0.085, 1.7, 0.36, 0.085, 1.69, 0.37, 0.1, 0, 0.35, 1, 'face', 'face'],
   [0.46, 0.98, 0.14, 0.2, 1.3, 0.42, 0, 0.05, 0.1, 1, 'hang', 'chest'],
   [0.2, 1.6, 0.75, 0.28, 1.75, 0.7, 0.16, 0, -0.1, 0, 'reach', 'reach'],
@@ -18368,7 +17980,6 @@ const TABLEAUX = [
   [0.33, 1.72, 0.26, 0.5, 1.0, 0.12, 0.05, 0.16, 0.2, 2, 'ear', 'hang'],
   [0.2, 1.75, 0.8, 0.2, 1.7, 0.82, 0.34, 0, -0.25, 0, 'grab', 'grab'],
 ];
-// how far out each body reaches at a given height
 const watcherGirth = (y, z) =>
   y < 0
     ? 0
@@ -18410,7 +18021,7 @@ Mourner.prototype.update = function (dt, G0) {
       -0.045 * dt,
       0.045 * dt,
     );
-  } // slower than you can be certain of
+  }
   else if (this.wasW) {
     this.wasW = false;
     const o = this.ps;
@@ -18482,7 +18093,6 @@ Mourner.prototype.pose = function (t, dt) {
   }
 };
 
-// ---- the drawn hound: 0-7 gallop, 8-15 stalk; panes slide late like loose cels --
 Hound.prototype.pose = function (t, dt) {
   const v = this.vel,
     hot = this.state === 'hunt' || this.state === 'alert';
@@ -18527,7 +18137,6 @@ Hound.prototype.pose = function (t, dt) {
     );
     m.scale.set(1, 1 + sq, 1 - sq * 0.4);
   });
-  // the head turns a little your way, never so far that it goes edge on
   this.p[4].rotation.y =
     clamp(
       angDiff(
@@ -18540,7 +18149,6 @@ Hound.prototype.pose = function (t, dt) {
   this.p[1].rotation.y = Math.sin(t * (hot ? 13 : 3)) * 0.16;
 };
 
-// ---- the concierge: greets, bows, tips the fez; or rears ----------------------
 {
   const base = Concierge.prototype.pose;
   Concierge.prototype.pose = function (t, dt) {
@@ -18588,7 +18196,7 @@ Hound.prototype.pose = function (t, dt) {
             : 0;
     const rise = this.sRise.to(bw * 0.85 + take * 0.72, dt),
       back = st === 'alert' ? take * 0.5 : 0;
-    base.call(this, t, dt); // spine first, then the acting on top of it
+    base.call(this, t, dt);
     const f = _z1.set(Math.sin(this.yaw), 0, Math.cos(this.yaw)),
       sd = _z2.set(f.z, 0, -f.x);
     for (let i = 0; i < 4; i++) {
@@ -18642,11 +18250,10 @@ Hound.prototype.pose = function (t, dt) {
         py - (py * Math.cos(a) - pz * Math.sin(a)),
         pz - (py * Math.sin(a) + pz * Math.cos(a)),
       );
-    } // the fez is hinged at the back, like a lid
+    }
   };
 }
 
-// ---- drifters: weight in the air, barrel rolls, a wind-up before the stoop ----
 {
   const base = Drifter.prototype.pose;
   Drifter.prototype.pose = function (t, dt) {
@@ -18708,7 +18315,6 @@ Hound.prototype.pose = function (t, dt) {
   };
 }
 
-// ---- spindle: sits to rock its mobile; a dropped-puppet alert ------------------
 {
   const base = Spindle.prototype.pose;
   Spindle.prototype.pose = function (t, dt) {
@@ -18796,7 +18402,6 @@ Hound.prototype.pose = function (t, dt) {
   };
 }
 
-// ---- pilgrims: a bow travels through the crowd; small hops; a held breath -------
 Choir.prototype.up = function (dt, G0) {
   const t = Glob.uT.value,
     f = Math.floor(t * 12);
@@ -18822,7 +18427,6 @@ Choir.prototype.up = function (dt, G0) {
         dz = P.pos.z - s.z,
         d = Math.hypot(dx, dz);
       if (d < 16) {
-        // they have their own affairs.  Now and then one glances round, and away again
         if (s.a0 === undefined) {
           s.a0 = s.a;
           s.gl = -4 - ((i * 3.1) % 7);
@@ -18886,7 +18490,6 @@ Choir.prototype.up = function (dt, G0) {
   for (const im of this.im) im.instanceMatrix.needsUpdate = true;
 };
 
-// ---- your body, afterwards: it feels for the head, finds a flower, composes itself
 const BODY = {
   R: [
     [0, [0.27, 0.86, 0.2]],
@@ -18988,7 +18591,6 @@ function animBody(b, dt, G0) {
     a.h.position.copy(tg);
     Palm.aim(a.h, a.s, 1, 0.6);
   }
-  // long after, when you are elsewhere in the room, it turns to keep you company
   if (t > 9 && G0 && G0.P.world.scene === b.parent && !G0.cap) {
     const d = _z1.subVectors(b.position, G0.e.cam.position).normalize(),
       seen =
@@ -19001,9 +18603,6 @@ function animBody(b, dt, G0) {
   }
 }
 
-// ============================================================================
-//  MARIONETTE - carved limewood, eight strings, nobody holding them
-// ============================================================================
 class Marionette extends Ent {
   constructor(w, o) {
     super(w, {
@@ -19101,7 +18700,6 @@ class Marionette extends Ent {
       c[0],
       this.tor,
     );
-    // head: hinged jaw, painted cheeks, a nose that tells the truth
     this.sk = w.obj(
       once('mhead', () => {
         const f = (x, y, z) => {
@@ -19661,7 +19259,6 @@ const _hmA = new M4(),
   _hmB = new M4(),
   puppetGirth = (y) =>
     y < -0.24 ? 0 : y < 0.08 ? 0.36 : y < 0.66 ? 0.3 : y < 1.4 ? 0.24 : 0;
-// a couple who have been waltzing since before the building ------------------
 class Waltz {
   constructor(w, m, R) {
     const g = (this.g = new THREE.Group());
@@ -19756,9 +19353,6 @@ class Waltz {
     placeSeg(A[3], v3(-0.2, 1.3, 0.3), v3(-0.2, 1.4, -0.28));
   }
 }
-// ============================================================================
-//  6b - THE SALT THEATRE.  A multiplane camera, built at full size, lit, and left on.
-// ============================================================================
 function buildTheatre() {
   const w = new World(
     'theatre',
@@ -19852,7 +19446,6 @@ function buildTheatre() {
     null,
     0x7a5a9a,
   );
-  // proscenium: opening 17 x 10.5
   for (const s of [-1, 1]) {
     P(G.box(6.4, H, 1.4, 0.1), 'marble', xf(s * 11.8, H / 2, 0), 0xf0d8c0);
     for (const x of [9.2, 11.0])
@@ -19869,7 +19462,6 @@ function buildTheatre() {
     N(Orn.garland(6.2, 0.7, 6), 'gold', xf(s * 4.9, 14.2, 0.8));
     N(faceRelief(), 'marble', xf(s * 7.6, 13.4, 0.7, 0, 0, 0, 0.55), 0xf4dcc8);
   }
-  // curtains: gathered up like a breath held
   for (const s of [-1, 1]) {
     const g = G.panel([0, 0, 0], [5.2, 0, 0], [0, 10.6, 0], 60, 26),
       p = g.attributes.position;
@@ -19933,7 +19525,6 @@ function buildTheatre() {
     g.computeVertexNormals();
     N(g, 'velvet', null, 0xc8263c);
   }
-  // footlights
   for (let i = 0; i < 17; i++) {
     const x = -8 + i;
     N(
@@ -19953,7 +19544,6 @@ function buildTheatre() {
     N(G.sph(0.08, 10, 8), 'emit', xf(x, SY + 0.14, -0.05), 0xffc070);
   }
   for (const x of [-6, 0, 6]) w.light(x, SY + 0.8, -1, 0xffa860, 3.4, 0.05);
-  // steps up at either side
   for (const s of [-1, 1])
     for (let i = 0; i < 5; i++)
       P(
@@ -19962,7 +19552,6 @@ function buildTheatre() {
         xf(s * 6.6, 0.12 * (i + 1), 2.1 - i * 0.42),
         i % 2 ? 0xe8b8a0 : 0xf4e0d0,
       );
-  // stalls and those who hold tickets
   const seat = once('seat', () =>
     merge([
       { g: G.box(0.74, 0.16, 0.62, 0.06), m: xf(0, 0.46, 0), c: 0xb01c34 },
@@ -20014,7 +19603,6 @@ function buildTheatre() {
         { ghost: 1 },
       );
     }
-  // tiers of boxes, each with its own small tragedy
   for (const s of [-1, 1])
     for (let k = 0; k < 2; k++)
       for (let i = 0; i < 5; i++) {
@@ -20093,7 +19681,6 @@ function buildTheatre() {
             0.08,
           );
       }
-  // ceiling: a painted oculus and a chandelier with too many arms
   N(picture(13, 13, 57), 'paint', xf(0, H - 0.015, 14, PI / 2), undefined);
   for (let i = 0; i < 24; i++)
     N(
@@ -20190,7 +19777,6 @@ function buildTheatre() {
     });
     w.light(0, 10.4, 14, 0xffb070, 5.5, 0.025);
   }
-  // ---- the multiplane.  Solid ground-rows make a slalom; painted flats slide behind them on cranks.
   const wave = (W2, h, n, ph, curl) => {
     const s = new THREE.Shape();
     s.moveTo(-W2 / 2, 0);
@@ -20374,7 +19960,6 @@ function buildTheatre() {
       N(G.cyl(0.015, 0.015, H, 4), 'gold', xf(s * 9, SY + 8, z));
   });
   N(picture(30, 14.5, 63), 'paint', xf(0, SY + 7.2, ZS + 0.12), undefined);
-  // paper clouds on wires; a ship that never arrives; stars on strings
   {
     const cl = (sd) => {
       const s = new THREE.Shape(),
@@ -20518,7 +20103,6 @@ function buildTheatre() {
     }
     w.obj(merge(st), 'emit', 0xffd890).userData.dyn = 1;
   }
-  // the paper moon, and what sleeps in the crook of it
   {
     const s = new THREE.Shape();
     s.absarc(0, 0, 2.7, -2.35, 1.1, false);
@@ -20564,7 +20148,6 @@ function buildTheatre() {
     new GoldEye(w, 10, 0.4, SY + 1.32, -25.2);
     w.light(0.4, SY + 3, -24, 0xffd090, 3.2, 0.07);
   }
-  // backstage clutter that is also cover
   for (const [x, z, k] of [
     [-12.6, -7, 0],
     [12.4, -11, 1],
@@ -20669,16 +20252,10 @@ function buildTheatre() {
     top: 15,
   });
   new Mourner(w, { at: [-9, SY, -27], yaw: 0.5, pose: 6 });
-  // a house of empty seats, but for one
   new Choir(w, crowd.slice(5, 6), 0x3a1a4a);
   return w;
 }
 
-// ============================================================================
-//  6c - THE ROOM THAT TURNS.  Walk at the wall.  Keep walking.
-//  Three gravities share one room: each copy of the space is the same meshes
-//  under a quarter turn, joined by unframed portals along the coved corners.
-// ============================================================================
 function buildTurn() {
   const A = 0x8a7ab0,
     w = new World(
@@ -20721,7 +20298,6 @@ function buildTurn() {
   w.def('gchk', K.CHECK, { B: 0x2a1a3a, Q: [0.7, 0.2, 0, 0] });
   w.def('lawn', K.LEAF, { B: 0xe0d070, Q: [1.0, 0.3, 0, 0] });
   w.def('damask', K.WALL, { B: 0xc88a5a, Q: [0.36, 0.4, 0, 0] });
-  // faces, each authored as if it were the floor
   const slab = (k, mt, c, z0, z1) =>
     put(
       G.panel([-S0, 0, z1], [2 * S0, 0, 0], [0, 0, z0 - z1], 10, 10),
@@ -20791,7 +20367,6 @@ function buildTurn() {
         );
       }
   }
-  // floor: a parlour
   const f0 = face(0),
     f1 = face(1),
     f2 = face(2);
@@ -20914,7 +20489,6 @@ function buildTurn() {
         );
     }
   }
-  // wall: a garden, growing outward
   for (const [x, z, k, s] of [
     [-7.6, 3.4, 0, 0.82],
     [7.4, 4.6, 1, 0.8],
@@ -21029,7 +20603,6 @@ function buildTurn() {
       NS,
     );
   }
-  // ceiling: a town, asleep, and the eye above it - which is to say below
   for (let i = 0; i < 34; i++) {
     const a = r() * TAU,
       R = r.r(5.4, 10.2),
@@ -21107,7 +20680,6 @@ function buildTurn() {
       NS,
     );
   }
-  // side walls: pictures hung for three different floors; a stair that uses all of them
   for (const s of [-1, 1])
     for (let i = 0; i < 6; i++) {
       const a = (i / 6) * TAU,
@@ -21191,7 +20763,7 @@ function buildTurn() {
       xf(s * S0, 0, 0, 0, (-s * PI) / 2),
       0xffffff,
       NS,
-    ); // the one axis all three floors agree on: the lamp is strung along it
+    );
   w.def('velv', K.CLOTH, { B: 0xf0c060, Q: [8, 2, 0.5, 0] });
   w.parts = B;
   for (const [mt, parts] of B) {
@@ -21205,7 +20777,6 @@ function buildTurn() {
       w.scene.add(m);
     }
   }
-  // the light hangs in the middle of everything
   for (let k = 0; k < NC; k++) {
     const c = v3(0, 0, 0).applyMatrix4(Rk(k));
     w.light(c.x, c.y, c.z, 0xffd0a0, 9, 0.02);
@@ -21242,7 +20813,6 @@ function buildTurn() {
         .multiply(_q1.setFromEuler(_e.set(t * 0.2, t * 0.3, 0)));
     });
   }
-  // gravity seams
   const n = v3(0, -1, 1).normalize(),
     seam = new M4().makeBasis(v3(1, 0, 0), v3(0, 1, 1).normalize(), n),
     L = S0 - F + F * Math.SQRT1_2,
@@ -21292,7 +20862,6 @@ function buildTurn() {
     [60, 0],
     [120, 0],
   ];
-  // the same eye, seen from the other floors
   for (const k of [0, 1]) {
     const q = mul(Rk(k), xf(0, 0, 0, PI));
     const g = new THREE.Group();
@@ -21371,30 +20940,26 @@ ENT.Marionette = Marionette;
   };
 }
 
-// ============================================================================
-//  THE ANGLER - it carries a golden eye in front of its mouth.  It is not one.
-// ============================================================================
 const AnglerParts = {
-  // upper body: a boulder of a fish with the mouth cut out of it
   body: () =>
     once('ang_body', () => {
       const f = (x, y, z) => {
         const ax = Math.abs(x);
         let d = S.ell(x, y - 0.05, z + 0.25, 0.8, 0.86, 1.25);
-        d = S.u(d, S.ell(ax - 0.5, y + 0.1, z - 0.45, 0.34, 0.36, 0.46), 0.25); // cheeks
+        d = S.u(d, S.ell(ax - 0.5, y + 0.1, z - 0.45, 0.34, 0.36, 0.46), 0.25);
         d = S.u(
           d,
           S.cap(x, y, z, 0, 0.62, 0.35, 0, 0.74, -0.55, 0.16, 0.22),
           0.25,
-        ); // brow ridge
-        d = S.u(d, S.tor(ax - 0.47, z - 0.62, y - 0.36, 0.17, 0.065), 0.1); // orbits
+        );
+        d = S.u(d, S.tor(ax - 0.47, z - 0.62, y - 0.36, 0.17, 0.065), 0.1);
         d = S.sub(
           d,
           S.ell(ax - 0.52, y - 0.37, z - 0.74, 0.14, 0.13, 0.18),
           0.05,
         );
-        d = S.sub(d, S.ell(x, y + 0.28, z - 0.95, 0.62, 0.3, 0.95), 0.12); // mouth
-        d = S.sub(d, S.ell(x, y + 0.72, z - 0.6, 0.9, 0.4, 0.8), 0.1); // room for the jaw
+        d = S.sub(d, S.ell(x, y + 0.28, z - 0.95, 0.62, 0.3, 0.95), 0.12);
+        d = S.sub(d, S.ell(x, y + 0.72, z - 0.6, 0.9, 0.4, 0.8), 0.1);
         const gill =
           Math.abs(Math.sin((z + 0.35) * 13)) *
           smooth(-0.75, -0.5, z) *
@@ -21443,7 +21008,6 @@ const AnglerParts = {
         },
       ];
       for (let i = 0; i < 17; i++) {
-        // needles, longest at the corners of the smile
         const a = lerp(-1.25, 1.25, i / 16),
           l = 0.2 + 0.16 * Math.abs(Math.sin(i * 2.3)) + 0.08 * Math.abs(a);
         p.push({
@@ -21468,7 +21032,7 @@ const AnglerParts = {
           9,
         ),
         c: 0xc85a6a,
-      }); // tongue
+      });
       for (let i = 0; i < 9; i++)
         p.push({
           g: G.tube(
@@ -21507,7 +21071,6 @@ const AnglerParts = {
         }),
       ),
     ),
-  // one vertebra of the tail with its own ruff of fin
   seg: () =>
     once('ang_seg', () => {
       const p = [
@@ -21550,7 +21113,7 @@ const AnglerParts = {
     once('ang_fan', () =>
       merge(
         Array.from({ length: 9 }, (_, i) => {
-          const a = (i - 4) * 0.24; // each ray is a bone with a web on it
+          const a = (i - 4) * 0.24;
           return [
             {
               g: Orn.leaf(1.0 - Math.abs(a) * 0.28, 0.3, 0.28, 7, 4),
@@ -21618,13 +21181,11 @@ const AnglerParts = {
       }
       return merge(p);
     }),
-  // things that have been fastened to it over the years
   salvage: () =>
     once('ang_salvage', () => {
       const p = [],
         r = rng(23);
       for (let i = 0; i < 30; i++) {
-        // barnacles, seated on the flank
         const a = r.r(-0.5, 1.2),
           b = r.r(-0.9, 0.35),
           s = i % 2 ? 1 : -1,
@@ -21750,7 +21311,6 @@ class Angler extends Ent {
       e.position.set(s * 0.53, 0.37, 0.66);
       return e;
     });
-    // the lure: worn gold already, which ought to have warned you
     this.lure = new THREE.Group();
     this.hd.add(this.lure);
     this.lure.position.set(0, 0.72, 0.3);
@@ -21807,7 +21367,6 @@ class Angler extends Ent {
     this.pos.y += this.fly;
     this.home.copy(this.route[0]);
   }
-  // swims down the streets, not through the houses
   step(target, speed, dt) {
     const W = this.world,
       y0 = W.floor(this.pos.x, this.pos.z, this.pos.y + 0.6),
@@ -21853,9 +21412,6 @@ class Angler extends Ent {
     this.le.getWorldPosition(this.light.p);
     this.light.on = this.on;
   }
-  // The spine feels for what is beside it.  The tail is laid out joint by joint as it
-  // is about to swing; wherever it would touch, the joints ahead of that point give
-  // way sideways, a little each, until the whole of it passes.
   feel(sway, dt) {
     const N = this.seg.length,
       B = this.bend || (this.bend = new Array(N).fill(0)),
@@ -21875,7 +21431,6 @@ class Angler extends Ent {
           const end = i === N - 1,
             bx = -Math.sin(th),
             bz = -Math.cos(th);
-          // the last joint carries the fan, which is long and tall
           for (const [l, dy, r] of end
             ? [
                 [0.45, 0, 0.3],
@@ -21894,7 +21449,6 @@ class Angler extends Ent {
             tight = Math.max(tight, Math.min(1, m / 0.3));
             const mx = c.x - X,
               mz = c.z - Z;
-            // sideways, as the joint turns; met end on, it keeps the way it leans already
             let side = mx * bz - mz * bx;
             if (Math.abs(side) < 0.35 * m)
               side = (T[i] + T[0] + sway[0] >= 0 ? 0.5 : -0.5) * m;
@@ -21914,7 +21468,6 @@ class Angler extends Ent {
     this.tight = damp(this.tight || 0, tight, tight ? 9 : 1.6, dt);
     return B;
   }
-  // the light goes out first.  That is all the warning there is.
   pose(t, dt) {
     const st = this.state,
       hot = st === 'alert' || st === 'hunt',
@@ -21982,7 +21535,6 @@ class Angler extends Ent {
     );
     this.body.position.y = Math.sin(q * 1.05) * 0.1;
     const f = hot ? 9 : 2.6 + this.vel * 1.2,
-      // in a narrow place it swims with smaller strokes
       amp =
         ((hot ? 0.2 : 0.12) + this.vel * 0.015) * (1 - 0.6 * (this.tight || 0));
     this.sw = (this.sw || 0) + dt * f;
@@ -22057,9 +21609,6 @@ class Angler extends Ent {
 }
 ENT.Angler = Angler;
 
-// ============================================================================
-//  A STREET OF HOUSES - every part is a part: sill under window, tile on batten
-// ============================================================================
 const Town = {
   window: (lit = 1) =>
     once('tw_win', () => {
@@ -22080,7 +21629,7 @@ const Town = {
           xf(s * 0.58, 0, 0.1),
           xf(0, 0, 0, 0, s * 0.42),
           xf(s * 0.27, 0, 0),
-        ); // shutters, ajar, on hinges
+        );
         p.push({ g: G.box(0.52, 1.5, 0.05, 0.015), m: M, c: 0x3a6a6a });
         for (let i = 0; i < 9; i++)
           p.push({
@@ -22113,7 +21662,6 @@ const Town = {
       });
       return merge(p);
     }),
-  // a planter under the sill, gone over to anemones
   box: () =>
     once('tw_box', () => {
       const p = [
@@ -22190,7 +21738,6 @@ const Town = {
       );
       return merge(p);
     }),
-  // roof of real tiles on real slopes.  Ridge along x; w across, d deep, h rise
   roof: (w, d, h) =>
     once(['tw_roof', w, d, h].join(), () => {
       const p = [],
@@ -22392,7 +21939,6 @@ const Town = {
       );
       return merge(p);
     }),
-  // a whole house.  Front faces +Z; M puts its doorstep on the street
   house(w, M, o) {
     const { W = 6.6, D = 7, F = 2, c = 0xd8b098, seed = 1 } = o,
       r = rng(seed * 97 + 5),
@@ -22433,7 +21979,7 @@ const Town = {
           'stone',
           xf(s * (W / 2 - 0.13), y + 0.1, z0 - 0.17),
           0xd0b8b0,
-        ); // quoins
+        );
     P(Orn.dentils(W, 0.16), 'stone', xf(0, h - 0.02, z0 + 0.04), 0xe8d8c8);
     const n = W > 6 ? 3 : 2,
       xs = Array.from({ length: n }, (_, i) => (i - (n - 1) / 2) * (W / n)),
@@ -22576,7 +22122,6 @@ const Town = {
     }
   },
 };
-// shop signs, cut from sheet gold
 const SIGN = {
   fish: () =>
     once('sg_fish', () =>
@@ -22623,9 +22168,6 @@ const SIGN = {
     ),
 };
 
-// ============================================================================
-//  4b - THE DROWNED QUARTER.  Nobody left.  Everyone is still in.
-// ============================================================================
 function buildDrown() {
   const w = new World(
     'drown',
@@ -22635,7 +22177,7 @@ function buildDrown() {
       sunI: 1.25,
       zen: 0x4ab0b8,
       mid: 0x1f6a86,
-      hor: 0x14506a, // the same as the haze, so the far water has no edge
+      hor: 0x14506a,
       nad: 0x081a2c,
       haze: 0x14506a,
       ambA: 0x4a96b8,
@@ -22659,7 +22201,7 @@ function buildDrown() {
     },
   );
   w.grav = 0.4;
-  w.sky(); // open water behind everything, where there was nothing at all
+  w.sky();
   const NS = { solid: false },
     P = (g, mt, m, c = 0xffffff, o) => w.put(g, mt, m, c, o),
     N = (g, mt, m, c = 0xffffff) => w.put(g, mt, m, c, NS),
@@ -22668,7 +22210,6 @@ function buildDrown() {
   w.def('plank', K.STONE, { B: 0x3a3a4a, Q: [1.1, 0, 0.1, 0.5] });
   w.def('slate', K.STONE, { B: 0x2a4a5a, Q: [0.9, 0.6, 0.25, 0.5] });
   w.def('cobble', K.CHECK, { B: 0x3a5a6a, Q: [0.72, 0.1, 0, 0] });
-  // iron that has been under water for years: no shine left in it
   w.def('hammer', K.CHROME, { Q: [3.5, 0.45, 0.95, 0] });
   const siltC = (p) =>
     C3(0x9ab0a0)
@@ -22682,7 +22223,6 @@ function buildDrown() {
     sway: 1,
     side: THREE.DoubleSide,
   });
-  // silt: level where the streets are, heaped against the edge of the world
   const pads = [
     [0, 0, 15],
     [0, 30, 12],
@@ -22715,9 +22255,8 @@ function buildDrown() {
       w.mat('silt'),
     ),
   );
-  // the surface, seen from the wrong side
   {
-    const g = tint(G.disc(660, 96).rotateX(PI), 0); // on past where you can see
+    const g = tint(G.disc(660, 96).rotateX(PI), 0);
     const a = g.attributes.aC;
     for (let i = 0; i < a.count; i++) a.setXYZ(i, 0.15, 0, 1);
     w.def('skin_of_sea', K.WATER, { B: 0x5ac8d0, Q: [0.35, 1.6, 0, 0] });
@@ -22744,7 +22283,6 @@ function buildDrown() {
     });
   }
 
-  // ---- paving ------------------------------------------------------------------
   const tiled = (x, z, m) =>
     Math.hypot(x, z) < 13.4 + m ||
     [
@@ -22774,7 +22312,6 @@ function buildDrown() {
       );
   }
 
-  // ---- fountain: a bronze sailor with an octopus for a hat ------------------------
   {
     P(G.sector(3.0, 3.7, 0, TAU, 48, 0.78, 1.0), 'marble', null, 0xd8e0d8);
     P(G.sector(3.7, 4.4, 0, TAU, 48, 0.36, 0.6), 'marble', null, 0xb8c8c8);
@@ -22917,7 +22454,6 @@ function buildDrown() {
     }
   }
 
-  // ---- the houses ----------------------------------------------------------------
   const pal = [
       0xe0b890, 0xd88a7a, 0x9ac0b0, 0xe8d0a8, 0xb09ac8, 0xc87a8a, 0x8ab0c8,
     ],
@@ -22958,7 +22494,6 @@ function buildDrown() {
   for (const x of [-18.2, -25.6, -33.0]) row(x, -5.3, 0);
   row(-33.6, 5.3, PI);
 
-  // garden walls close the slits between neighbours; no one should have to go in there
   {
     const gap = (x, z, ry) => {
       const M = xf(x, 0, z, 0, ry);
@@ -23000,7 +22535,6 @@ function buildDrown() {
     gap(-29.45, 5.3, PI);
   }
 
-  // ---- the tavern: the one house that is hollow ------------------------------------
   {
     const X = -22.4,
       W2 = 6.2,
@@ -23065,7 +22599,6 @@ function buildDrown() {
       0x2a4a5a,
     );
     N(SIGN.fish(), 'gold', xf(X + 3.6, 3.35, Z0 - 0.29, 0, PI, 0, 1.6));
-    // bar, barrels, bottles, stools, a piano that nobody has closed
     P(
       G.box(0.8, 1.12, 5.2, 0.06),
       'plank',
@@ -23359,7 +22892,6 @@ function buildDrown() {
     w.tav = [X, Z0];
   }
 
-  // ---- the clock tower -------------------------------------------------------------
   {
     const X = 0,
       Z = -34,
@@ -23392,7 +22924,6 @@ function buildDrown() {
           xf(X + sx * (a - 0.16), 0.95 + i * 0.5, Z + sz * (a - 0.16)),
           0xe0c8b8,
         );
-    // stair: four flights and a landing at every corner, each on its own bracket
     const q = 4.35,
       cs = [
         [-q, q],
@@ -23408,7 +22939,6 @@ function buildDrown() {
         y1 = y0 + 3.46,
         ux = Math.sign(x1 - x0),
         uz = Math.sign(z1 - z0),
-        // the legs stand in the sand, clear of the kerb that runs beside the street
         legX = X + Math.sign(x1) * 5.55,
         legZ = Z + z1 * 1.08;
       stairs(
@@ -23448,7 +22978,6 @@ function buildDrown() {
         xf(legX, y1, legZ),
         0xc8b8b8,
       );
-      // silt has gathered round its foot
       N(
         G.rev(
           G.prof([
@@ -23516,7 +23045,6 @@ function buildDrown() {
         0x70b8a0,
       );
     }
-    // clock faces, all stopped at the same minute except the one you can see from the square
     for (const [f, y] of [
       [0, 10.9],
       [1, 11.4],
@@ -23572,7 +23100,6 @@ function buildDrown() {
           });
       }
     }
-    // belfry
     P(
       G.box(a * 2 + 1.0, 0.5, a * 2 + 1.0, 0.06),
       'marble',
@@ -23658,7 +23185,6 @@ function buildDrown() {
     N(G.box(1.3, 0.06, 0.05, 0.01), 'gold', xf(X, top + 15.9, Z));
     N(G.cyl(0.04, 0.04, 1.4, 7), 'gold', xf(X, top + 15.7, Z));
     N(SIGN.fish(), 'gold', xf(X, top + 16.5, Z, 0, 0.8, 0, 2.2));
-    // the bell and its yoke; small fish live in it
     P(
       G.box(5.6, 0.32, 0.36, 0.05),
       'plank',
@@ -23725,7 +23251,6 @@ function buildDrown() {
     w.tower = [X, top, Z];
   }
 
-  // ---- lamps, a tram, a crane, boats ---------------------------------------------------
   const lamp = (x, z, i) => {
     P(Town.lamp(), 'hammer', xf(x, 0.06, z, 0, i), 0x5a8a7a);
     N(G.sph(0.19, 16, 12), 'emit', xf(x, 3.58, z), i % 3 ? 0xffc070 : 0x90ffe0);
@@ -23925,7 +23450,6 @@ function buildDrown() {
         });
     return merge(p);
   });
-  // the door you came by hangs beneath the largest of them
   const sky = new Portal('d_sky', w, {
     to: 's_drown',
     center: 1,
@@ -24016,7 +23540,6 @@ function buildDrown() {
     N(G.torus(0.25, 0.06, 7, 18), 'hammer', mul(M, xf(0, 1.85, 0)), 0x7a6a5a);
   }
 
-  // ---- gardens behind the houses: kelp to hide in, coral, amphorae ------------------------
   {
     const gl = [],
       V = [
@@ -24069,8 +23592,6 @@ function buildDrown() {
         (Math.abs(z) < 15 && Math.abs(x) > 13 && Math.abs(x) < 38)
       )
         continue;
-      // what grows or sinks here does so in sand: anything that came down on the
-      // paving is carried outward until all of it is clear of tile and kerb
       for (let k = 0; k < 40 && tiled(x, z, 2); k++) {
         x += Math.cos(a) * 0.3;
         z += Math.sin(a) * 0.3;
@@ -24108,8 +23629,6 @@ function buildDrown() {
           0x7a9aa0,
         );
       else {
-        // it toppled long ago and has been sinking since: half the belly is under,
-        // and the current has banked silt along one flank of it
         const tip = 1.45 + (r.r(0.9, 1.5) - 0.9) * 0.35,
           turn = r() * 6,
           sc = r.r(0.6, 1.0),
@@ -24162,7 +23681,6 @@ function buildDrown() {
     }
   }
 
-  // ---- doors ---------------------------------------------------------------------------------
   Frames.classic(
     w,
     new Portal('d_out', w, {
@@ -24184,7 +23702,6 @@ function buildDrown() {
   w.spawn = [0, 10, 0];
   w.arrive = [0, 9];
 
-  // ---- inhabitants ------------------------------------------------------------------------------
   new Angler(w, {
     at: [0, 0, 24],
     route: [
@@ -24231,7 +23748,6 @@ function buildDrown() {
       c: 0xe87a5a,
     })),
   );
-  // shoals: one body of sixty fish, turning like a thought
   {
     const g = once('dfish', () =>
       merge([
@@ -24318,7 +23834,7 @@ function buildDrown() {
         at(d.s, d.a, d, a);
         at(d.s, d.a + 0.02, d, b);
         b.sub(a).normalize();
-        const near = a.distanceTo(eyeAt); // a shoal opens around you
+        const near = a.distanceTo(eyeAt);
         if (near < 1.5 && near > 0.01) a.sub(eyeAt).setLength(1.5).add(eyeAt);
         q.setFromUnitVectors(_z5.set(0, 0, 1), b);
         im.setMatrixAt(
@@ -24335,7 +23851,6 @@ function buildDrown() {
       im.instanceMatrix.needsUpdate = true;
     });
   }
-  // bubbles from every chimney and grate
   {
     const V = [
         ...w.vents,
@@ -24444,9 +23959,6 @@ function buildDrown() {
 }
 BUILD.splice(BUILD.indexOf(buildGlass), 0, buildDrown);
 
-// ============================================================================
-//  JACK - a box that waits.  He has to be wound; while he is winding, run.
-// ============================================================================
 const JackParts = {
   box: () =>
     once('jk_box', () => {
@@ -24582,7 +24094,6 @@ const JackParts = {
         },
       ]),
     ),
-  // six turns of sprung wire, one unit tall
   coil: () =>
     once('jk_coil', () =>
       G.tube(
@@ -24598,7 +24109,6 @@ const JackParts = {
         7,
       ),
     ),
-  // concertina of cloth around the coil
   sleeve: () =>
     once('jk_sleeve', () =>
       G.rev(
@@ -24710,7 +24220,6 @@ const JackParts = {
     }),
   paint: () =>
     once('jk_paint', () => {
-      // greasepaint for half a face
       const f = Parts.halfMask(),
         z = (x, y) => surfZ(f, x, y),
         p = [];
@@ -24861,7 +24370,6 @@ class Jack extends Ent {
     this.py = this.yaw;
     markDyn(g);
   }
-  // everything he does on foot is a hop
   step(target, speed, dt, G0) {
     const hot = this.state === 'hunt',
       T = hot ? 0.6 : 1.15;
@@ -25107,7 +24615,7 @@ class Jack extends Ent {
                 : 'rest';
       Palm.mode(gs, a.s, _z5.subVectors(p, sh).normalize());
       if (winding && a.s > 0) {
-        Palm.fin.set(-0.2, -1, 0).normalize(); // a fist closed over the handle
+        Palm.fin.set(-0.2, -1, 0).normalize();
         Palm.pal.set(0, 0, -1);
       } else if (!this.grab && !winding) {
         Palm.side(p, a.s, JL, 0.075);
@@ -25149,11 +24657,7 @@ class Jack extends Ent {
 }
 ENT.Jack = Jack;
 
-// ============================================================================
-//  THINGS THAT CARRY YOU - turning floors and rising ones
-// ============================================================================
 const Rides = {
-  // floors that only exist while they pass under you
   ground(w, x, z, top) {
     let y = -Infinity;
     if (w.decks)
@@ -25201,7 +24705,6 @@ const Rides = {
 };
 const FAIR = [0xc82a3c, 0xf4e4c8, 0x2a4a9a, 0xf0b040, 0x2a7a6a, 0x8a3a8a];
 const FairKit = {
-  // a beast for the carousel: carved, saddled, mid-leap
   horse: () =>
     once('fr_horse', () => {
       const f = (x, y, z) => {
@@ -25375,7 +24878,6 @@ const FairKit = {
         });
       return merge(p);
     }),
-  // gondola: a scalloped bucket with a parasol
   gondola: () =>
     once('fr_gond', () => {
       const p = [
@@ -25445,7 +24947,6 @@ const FairKit = {
         m: xf(p[0], p[1], p[2], 0, 0, 0, r),
       })),
     ),
-  // rows of lamps that chase: three meshes, one lit after another
   chase(w, pts, col, parent, r = 0.07) {
     const M = [0, 1, 2].map((k) => {
       const m = w.own('emit', { Q: [2.4, 0, 0, 0] }),
@@ -25511,7 +25012,6 @@ const FairKit = {
     }),
   toy: (k) =>
     once('fr_toy' + k, () => {
-      // bears, ducks, small moons
       if (k === 0)
         return merge([
           {
@@ -25606,7 +25106,6 @@ const FairKit = {
         { g: Orn.rosette(0.26, 2, 12), m: xf(0, 0.24, -0.02), c: 0xf0c050 },
       ]);
     }),
-  // striped canvas pavilion
   tent: (R, H, n = 16) =>
     once(['fr_tent', R, H, n].join(), () =>
       merge([
@@ -25675,9 +25174,6 @@ const FairKit = {
     ),
 };
 
-// ============================================================================
-//  5b - THE FAIR THAT STAYED.  Closing time was forty years ago.
-// ============================================================================
 function buildFair() {
   const w = new World(
     'fair',
@@ -25730,7 +25226,7 @@ function buildFair() {
     sway: 1,
     side: THREE.DoubleSide,
   });
-  w.def('mirror', K.CHROME, { Q: [0.4, 0.015, -1, 0] }); // these are truly mirrors
+  w.def('mirror', K.CHROME, { Q: [0.4, 0.015, -1, 0] });
   w.terrain = new Terrain(140, 140, (x, z) => {
     const R = Math.hypot(x, z - 2);
     let h = (fbm2(x * 0.06, z * 0.06 + 4, 4) - 0.5) * 1.3;
@@ -25793,7 +25289,6 @@ function buildFair() {
     par: 0.88,
     y: -34,
   });
-  // duckboards down the middle
   for (let i = 0; i < 62; i++)
     P(
       G.box(4.6, 0.12, 0.62, 0.03),
@@ -25803,7 +25298,6 @@ function buildFair() {
     );
   P(G.sector(8.6, 11.6, 0, TAU, 70, 0.07, 0.3), 'board', null, 0x9a6a5a);
 
-  // ---- carousel -------------------------------------------------------------------
   {
     P(G.sector(0.01, 7.6, 0, TAU, 60, 0.2, 0.5), 'board', null, 0x6a3a4a);
     P(G.sector(0.01, 6.9, 0, TAU, 60, 0.42, 0.4), 'board', null, 0xb8785a);
@@ -25992,7 +25486,6 @@ function buildFair() {
     w.light(0, 4.1, -5, 0xffb060, 6, 0.05);
   }
 
-  // ---- the great wheel: step in as it passes, step out when you like ---------------------
   {
     const X = -27,
       Y = 14.8,
@@ -26180,7 +25673,6 @@ function buildFair() {
     G1.forEach((q) => markDyn(q.o));
     set(0);
     w.tick.push(set);
-    // boarding deck: two steps up, a gap where the buckets come through
     P(G.box(5.4, 0.3, 1.5, 0.05), 'board', xf(X, -0.05, Z + 2.05), 0xa87a5a);
     P(
       G.box(1.3, 2.4, 1.3, 0.06),
@@ -26199,7 +25691,6 @@ function buildFair() {
     w.light(X, 4, Z + 3.5, 0xff8a70, 5, 0.05);
   }
 
-  // ---- swinging chairs -----------------------------------------------------------------------
   {
     const X = 26,
       Z = -13;
@@ -26373,7 +25864,6 @@ function buildFair() {
     w.light(X, 5.6, Z + 2, 0xff7a9a, 5, 0.05);
   }
 
-  // ---- helter-skelter: go up the slide, it is quieter ---------------------------------------------
   {
     const X = 25,
       Z = 19,
@@ -26470,25 +25960,35 @@ function buildFair() {
         );
     }
     P(
-      G.sector(0.01, 2.75, 0, TAU, 36, H + 0.08, 0.3),
+      G.sector(0.01, 1.65, 0, TAU, 36, H + 0.08, 0.3),
+      'board',
+      xf(X, 0, Z),
+      0x7a4a5a,
+    );
+    const aE = a0 + turns * TAU,
+      deck = 1.9;
+    P(
+      G.sector(1.6, 3.1, aE - 0.04, aE + deck, 16, H + 0.08, 0.3),
       'board',
       xf(X, 0, Z),
       0x7a4a5a,
     );
     for (let i = 0; i < 9; i++) {
-      const a = a0 + turns * TAU + 0.85 + (i / 9) * 4.9;
+      const f = 0.3 + (i / 9) * TAU,
+        a = aE + f,
+        y = f < deck ? H : 0.06 + H * (1 - (TAU - f) / (turns * TAU));
       N(
         FairKit.pole(3.3),
         'gold',
         xf(
-          X + Math.cos(a) * 2.55,
-          H,
-          Z + Math.sin(a) * 2.55,
+          X + Math.cos(a) * 3.05,
+          y,
+          Z + Math.sin(a) * 3.05,
           0,
           0,
           0,
           0.8,
-          1,
+          (H + 2.6 - y) / 3.3,
           0.8,
         ),
       );
@@ -26550,7 +26050,6 @@ function buildFair() {
     w.light(X - 3.5, 2.6, Z + 2, 0xffa860, 4, 0.06);
   }
 
-  // ---- the house of mirrors -------------------------------------------------------------------------
   {
     const MAP = [
         '#####.#####',
@@ -26658,7 +26157,6 @@ function buildFair() {
       const [x, z] = at(i, j);
       w.light(x, 2.4, z, q, 3.2, 0.1);
     }
-    // its face: a laughing front with the way in for a throat
     const F = xf(0, 0, oz + c / 2 + 0.1),
       T = (g, mt, m, q = 0xffffff, o = NS) => w.put(g, mt, mul(F, m), q, o);
     for (const s of [-1, 1]) {
@@ -26717,7 +26215,6 @@ function buildFair() {
     }));
   }
 
-  // ---- stalls --------------------------------------------------------------------------------------------
   const stall = (x, z, s, k) => {
     const M = xf(x, 0.02, z, 0, (-s * PI) / 2),
       T = (g, mt, m, c = 0xffffff, o = NS) => w.put(g, mt, mul(M, m), c, o),
@@ -27007,7 +26504,6 @@ function buildFair() {
     [-7.2, 18.2, -1, 0],
   ].forEach((a) => stall(...a));
 
-  // ---- test your strength; an organ that plays itself; tents; poles --------------------------------------------
   {
     const X = 11.6,
       Z = 10.4,
@@ -27120,7 +26616,7 @@ function buildFair() {
       );
     }
     T(G.box(4.7, 0.5, 0.24, 0.05), 'paintw', xf(0, 4.9, 0.45), 0xc82a3c);
-    T(Orn.mascaron(), 'gold', xf(0, 4.95, 0.58, 0, 0, 0, 1.3)); // two bandsmen, on twos, for ever
+    T(Orn.mascaron(), 'gold', xf(0, 4.95, 0.58, 0, 0, 0, 1.3));
     for (const s of [-1, 1]) {
       const g = new THREE.Group();
       g.applyMatrix4(mul(M, xf(s * 1.45, 2.8, 0.72)));
@@ -27303,7 +26799,6 @@ function buildFair() {
     ])
       w.light(x, 5, z, 0xffb068, 4, 0.05);
   }
-  // balloons, tied to the things that will not leave
   {
     const L = [],
       knots = [
@@ -27444,7 +26939,6 @@ function buildFair() {
     }
     w.scatter(tuft(11, 0.72, 0.36, 0x2a2a3a, 0xd8b070), 'grass', gl, 24);
   }
-  // the edge: a picket fence between here and nothing
   for (let i = 0; i < 150; i++) {
     const a = (i / 150) * TAU,
       x = Math.cos(a) * 50.4,
@@ -27471,7 +26965,6 @@ function buildFair() {
     );
   }
 
-  // ---- doors ----------------------------------------------------------------------------------------------------------
   Frames.classic(
     w,
     new Portal('f_drown', w, {
@@ -27610,7 +27103,6 @@ function buildFair() {
   w.finish();
   w.spawn = [0, 39, 0];
 
-  // ---- inhabitants --------------------------------------------------------------------------------------------------------
   new Jack(w, {
     at: [-1.5, 0, 16],
     route: [
@@ -27647,7 +27139,6 @@ function buildFair() {
     cols: [0x4a3a7a, 0x8a4a6a, 0x2a2a5a],
     seed: 77,
   });
-  // rockets, politely, every so often
   {
     const n = 90,
       im = new THREE.InstancedMesh(
@@ -27707,7 +27198,6 @@ function buildFair() {
 }
 BUILD.splice(BUILD.indexOf(buildGlass), 0, buildFair);
 
-// ---- the ways in: a well on the beach, a gate washed up beside it, a stage door
 {
   const E = Extra.shore;
   Extra.shore = (w) => {
@@ -27852,9 +27342,6 @@ BUILD.splice(BUILD.indexOf(buildGlass), 0, buildFair);
   };
 }
 
-// ============================================================================
-//  PLAYER - a floating capsule that can fall through floors into walls
-// ============================================================================
 const EYE = 1.65,
   EYE_C = 0.92,
   REACH = 1.75;
@@ -27901,7 +27388,6 @@ class Player {
   head(out) {
     return out.set(this.pos.x, this.pos.y + this.h, this.pos.z);
   }
-  // is this contact point inside a doorway (so that walls and floor behind it do not exist)?
   inDoor(q) {
     for (const p of this.world.portals) {
       if (p === this.lid || p.free) continue;
@@ -27948,9 +27434,6 @@ class Player {
     }
     return y;
   }
-  // ---- under the rail -----------------------------------------------------------
-  // Beside a handrail, facing it, a crouch becomes one long movement: down, across
-  // between two posts, and over the edge.  Hunted, you need not even face it squarely.
   railGap() {
     const R = this.world.rail,
       P = this.pos;
@@ -27974,7 +27457,6 @@ class Player {
     const i = Math.floor(t * R.n),
       f = t * R.n - i;
     for (const k of f > 0.5 ? [0, 1, -1] : [0, -1, 1]) {
-      // straight across where you are, only never close to a post
       const q = (i + (k ? k + 0.5 : clamp(f, 0.18, 0.82))) / R.n;
       if (q < 0.045 || q > 0.985) continue;
       const b = R.a0 + q * R.span,
@@ -28002,7 +27484,6 @@ class Player {
     this.vel.z = (z - P.z) / dt;
     P.x = x;
     P.z = z;
-    // the head goes down first, and comes up a little once it is through
     this.h =
       lerp(S0.h, 0.58, smooth(0, 0.36, u)) +
       (EYE_C - 0.58) * smooth(R.edge - 0.05, R.out + 0.1, r);
@@ -28035,7 +27516,6 @@ class Player {
         this.vel.y = 0;
         this.slid = 8;
         this.events.push('step');
-        // whoever was after you comes to the rail, and finds nobody there
         for (const e of w.ents)
           if (e.knows || e.state === 'hunt') e.last.copy(this.pos);
       }
@@ -28048,12 +27528,10 @@ class Player {
     }
     const wantC = I.crouch && !this.swim,
       was = this.crouch;
-    // stay down while anything is over any part of you
     this.crouch = wantC || (was && !this.swim && this.headroom(0) < EYE + 0.12);
     if (this.crouch && !was)
       this.glide = clamp((Math.hypot(this.vel.x, this.vel.z) - 3.4) / 3) * 0.75;
     this.glide = Math.max(0, (this.glide || 0) - dt);
-    // the head goes to where there is room for it, and starts before it has to
     let tall = EYE;
     if (this.crouch) {
       const room = Math.min(
@@ -28063,7 +27541,6 @@ class Player {
       );
       tall = clamp(room - 0.2, 0.5, EYE_C);
     }
-    // eased at both ends: it gathers, moves, and settles
     const w0 = this.crouch && tall < this.h ? 13 : 9.5,
       dh = this.h - tall,
       tmp = ((this.hv || 0) + w0 * dh) * dt,
@@ -28082,7 +27559,6 @@ class Player {
           : I.run
             ? 8.8
             : 4.0;
-    // a run carries on into the crouch for a moment, like a slide
     this.pace = damp(
       this.pace === undefined ? sp0 : this.pace,
       sp0,
@@ -28102,7 +27578,6 @@ class Player {
       this.grounded = false;
       this.events.push('jump');
     }
-    // out of the water: one good kick, enough to get a knee over a pier
     this.leap = Math.max(0, (this.leap || 0) - dt);
     if (this.leap && this.vel.y <= 0 && this.pos.y < w.waterY - 1)
       this.leap = 0;
@@ -28167,7 +27642,6 @@ class Player {
     const n = Math.max(1, Math.ceil((this.vel.length() * dt) / 0.2));
     for (let i = 0; i < n; i++) if (this.sub(dt / n)) break;
     if (this.soft) {
-      // straight down the open middle, clear of the turns of the ramp below
       const r = Math.hypot(this.pos.x, this.pos.z),
         q = clamp(r, 13.8, 14.6) / (r || 1);
       if (this.grounded || !w.rail) this.soft = false;
@@ -28177,7 +27651,6 @@ class Player {
       }
     }
     this.camOff = damp(this.camOff, 0, 6, dt);
-    // after a door the view comes upright the way a head does: slow, sure, slow
     if (this.tilt) {
       const T = this.tilt;
       T.t += dt;
@@ -28251,7 +27724,6 @@ class Player {
           P.x = _p5.x;
           P.z = _p5.z;
         }
-    // the head keeps its distance too, from walls and from everything hung on them
     if (!this.sink)
       for (let i = 0; i < 3; i++) {
         _p5.set(P.x, P.y + this.h, P.z);
@@ -28322,7 +27794,6 @@ class Player {
       this.lid = null;
     return this.cross(e0);
   }
-  // clear height above the feet, here or a little further along the way you are going
   headroom(ahead) {
     const w = this.world,
       hv = Math.hypot(this.vel.x, this.vel.z),
@@ -28357,7 +27828,6 @@ class Player {
     }
     return best;
   }
-  // living and moving things take up room as well
   jostle(dt) {
     const w = this.world,
       P = this.pos,
@@ -28389,7 +27859,6 @@ class Player {
       for (const s of c.s)
         out(s.x, s.z, 0.34 * s.s + 0.2, s.y - 0.1, s.y + 1.4 * s.s);
     for (const b of w.bumps || []) out(b.x, b.z, b.r, b.y0, b.y1);
-    // aboard: stay inside the bucket until it is near enough to the ground to leave
     if (w.decks)
       for (const d of w.decks) {
         const dx = P.x - d.p.x,
@@ -28433,7 +27902,7 @@ class Player {
       e = v3().copy(e1).applyMatrix4(p.M).addScaledVector(D.n, 0.03),
       q = this.look(new Q4()).premultiply(p.R);
     this.vel.applyQuaternion(p.R);
-    const f = v3(0, 0, -1).applyQuaternion(q); // keep the view; let gravity catch up
+    const f = v3(0, 0, -1).applyQuaternion(q);
     if (p.free) {
       const h = Math.hypot(f.x, f.z);
       if (h < 0.8) {
@@ -28479,7 +27948,6 @@ class Player {
         this.pos.z + D.n.z * 0.3,
         Math.min(this.pos.y + 2.4, Math.max(D.floorY + 1.2, this.pos.y + 0.5)),
       );
-      // a threshold is stepped over, up or down; nobody drops off one
       if (fl > this.pos.y - 1.1 && fl < this.pos.y + 2.4) {
         this.camOff = this.pos.y - fl;
         this.pos.y = fl;
@@ -28490,7 +27958,6 @@ class Player {
       }
       if (this.vel.y > 0) this.vel.y *= 0.3;
     }
-    // hand every leftover offset to one long ease
     this.sag = sag0 + this.camOff;
     this.camOff = 0;
     this.tilt = {
@@ -28534,7 +28001,6 @@ class Player {
     _qi.identity();
     if (!this.sink) this.keepEye(cam.position);
   }
-  // the last word: whatever the body did, the eye itself is never inside anything
   keepEye(c) {
     const w = this.world,
       skip = (q) => !!this.inDoor(q),
@@ -28571,7 +28037,6 @@ const _p1 = v3(),
   _qi = new Q4(),
   _eu = new THREE.Euler(0, 0, 0, 'YXZ');
 
-// first-person hands and the body they belong to ------------------------------
 class Hands {
   constructor(w) {
     this.g = new THREE.Group();
@@ -28676,8 +28141,6 @@ class Hands {
           Math.min(dt, 0.05),
         ),
       );
-      // holding: palms up, a cup of two hands.  Reaching: palms down and inward,
-      // thumbs together, the way one takes something off a shelf
       g.rotation.set(-PI / 2 + 0.45, s * -0.28, s * 0.5, 'YXZ');
       if (r > 0.001) {
         const D = Hands.probe;
@@ -28688,8 +28151,6 @@ class Hands {
       }
     }
   }
-  // Where a ball of radius GRIP comes to rest on these two palms.  Found once, by
-  // lowering it between the sculpted hands until it touches them
   rest() {
     if (this.seat) return this.seat;
     const pts = [],
@@ -28717,11 +28178,10 @@ class Hands {
     for (let z = -0.4; z <= -0.28; z += 0.01) {
       let h = 0.05;
       while (h > -0.3 && gap(h, z) > -0.0015) h -= 0.002;
-      if (!best || h < best.y) best = v3(0, h, z); // the lowest hollow of the cup
+      if (!best || h < best.y) best = v3(0, h, z);
     }
     return (this.seat = best.sub(v3(0, -0.235, -0.27)));
   }
-  // carried by the hands: goes where they go, turns when they turn
   slot(out) {
     return out
       .addVectors(this.h[0].position, this.h[1].position)
@@ -28734,7 +28194,7 @@ class Hands {
     return out.copy(this.g.quaternion).multiply(Hands.up);
   }
 }
-const GRIP = 0.066; // radius of a golden eye in the hand
+const GRIP = 0.066;
 Hands.up = new Q4().setFromUnitVectors(
   v3(0, 0, 1),
   v3(0, 0.62, 0.78).normalize(),
@@ -28822,9 +28282,6 @@ function makeBody(w) {
   return g;
 }
 
-// ============================================================================
-//  SOUND - one long glissando downward; every door lowers the floor of it
-// ============================================================================
 class Sound {
   constructor() {
     this.on = false;
@@ -29137,9 +28594,6 @@ Sound.T = {
   iris: { r: 36.7, f: 0.944, w: 180, g: 0.06, c: 300, s: [0, 1, 4, 6, 8, 11] },
 };
 
-// ============================================================================
-//  GAME
-// ============================================================================
 class Game {
   constructor(eng) {
     this.e = eng;
@@ -29213,12 +28667,9 @@ class Game {
     this.P.place(this.shore, s[0], s[1], s[2]);
     this.enter(this.shore);
   }
-  // ---- checkpoints: the last door that let you into somewhere new --------------
   note(door) {
     this.mark = { door, held: [...this.P.held] };
-    // over the threshold: what you carry is yours now, and goes out of sight
     for (const e of this.P.held) e.stowed = true;
-    // the place behind you forgets; the place ahead was never told
     for (const e of door.dest.world.ents) this.soothe(e, false);
     for (const e of door.world.ents) this.soothe(e, true);
   }
@@ -29257,7 +28708,6 @@ class Game {
     let spot = null,
       best = 1e9;
     const q = v3();
-    // nearest place to stand that is clear of the doorway itself
     if (N && from.y > -Infinity)
       for (let i = 0; i < N.y.length; i++) {
         N.pos(i, q);
@@ -29279,7 +28729,6 @@ class Game {
     P.tilt = null;
     P.sag = 0;
     P.noLift = !!w.updraft;
-    // nobody is waiting at the door, and nobody notices anything for a while
     for (const e of w.ents)
       if (Math.hypot(e.pos.x - spot.x, e.pos.z - spot.z) < 10) {
         e.pos.copy(e.home);
@@ -29289,12 +28738,10 @@ class Game {
     this.safe = 5;
     this.enter(w);
   }
-  // ---- what the world is allowed to ask --------------------------------------
   onAlert() {
     this.snd.ev('alert');
   }
   observes(ent) {
-    // is a mourner on screen and unobstructed?
     const c = this.e.cam;
     _g1.set(ent.pos.x, ent.pos.y + 1.2, ent.pos.z).sub(c.position);
     const d = _g1.length();
@@ -29339,7 +28786,6 @@ class Game {
     if (d.length() < 0.1) d.set(0, 0, 1);
     d.normalize();
     ent.yaw = Math.atan2(d.x, d.z);
-    // arm's length is different for everyone; long faces need more room
     const kind = Object.keys(ENT).find((k) => ent.constructor === ENT[k]),
       gap =
         ent instanceof Hound
@@ -29361,13 +28807,12 @@ class Game {
       this.P.pos.z - d.z * k,
     );
   }
-  // "Stay."  The head is lifted off, politely, and shown the rest of itself.
   capTick(dt) {
     const C = this.cap,
       c = this.e.cam,
       E = C.ent,
       t = (C.t += dt * 0.92);
-    E.pos.lerp(C.stand, 1 - Math.exp(-11 * dt)); // steps up to you, rather than appearing
+    E.pos.lerp(C.stand, 1 - Math.exp(-11 * dt));
     const eh = E.hd
       ? E.hd.getWorldPosition(_g1)
       : _g1.set(E.pos.x, E.pos.y + E.eyeY + 0.1, E.pos.z);
@@ -29403,7 +28848,7 @@ class Game {
         const b = (C.body = this.w.spare || makeBody(this.w));
         this.w.spare = null;
         b.visible = true;
-        b.userData.planted = E instanceof Watcher; // the others only take
+        b.userData.planted = E instanceof Watcher;
         b.position.copy(C.pos);
         b.rotation.set(0, C.yaw + PI, 0, 'YXZ');
         b.userData.fall = C.air ? { v: 0, y0: C.pos.y, k: 0 } : null;
@@ -29449,7 +28894,7 @@ class Game {
       );
       c.quaternion.slerp(q, 1 - Math.exp(-5 * dt));
       if (C.body.userData.planted && !C.creak && t > 1.35 + BLOOM.start) {
-        C.creak = true; // green wood, stretching
+        C.creak = true;
         this.snd.noise(130, 0.05, 4.4, 6, 540);
         this.snd.noise(1900, 0.012, 4.8, 9, 3600);
       }
@@ -29459,7 +28904,6 @@ class Game {
     this.st.gold = 0.35 * smooth(1.3, 1.5, t) * smooth(3, 1.7, t);
     this.st.lid = smooth(7.0, 8.0, t);
     if (t > 8.2) {
-      // what you had already carried through a door stays yours
       const kept =
         this.mark && this.mark.door.world === this.w ? this.mark.held : [];
       for (const e of this.P.held) if (!kept.includes(e)) this.returnEye(e);
@@ -29485,7 +28929,6 @@ class Game {
         }
       this.cap = null;
       this.lidT = 0;
-      // nothing is left lying about: by the time you wake it was never there
       const b = C.body;
       this.bodies = [];
       if (b) {
@@ -29500,20 +28943,17 @@ class Game {
       this.wake();
     }
   }
-  // Taken in mid-air, the rest of you simply drops, and goes over where it lands.
-  // The view stays where it was.  True while there is nothing else for it to do.
   tumble(b, dt) {
     const F = b.userData.fall;
     if (!F) return false;
     const w = this.w,
       p = b.position;
     if (F.v === 0 && !F.down) {
-      animBody(b, 0, this); // arms at its sides
+      animBody(b, 0, this);
       F.floor = w.floor(p.x, p.z, p.y + 0.3);
     }
     if (!F.down) {
       F.v -= 14.5 * (w.grav || 1) * dt;
-      // water lets it sink slowly
       if (w.waterY !== undefined && p.y < w.waterY - 0.6)
         F.v = Math.max(F.v, damp(F.v, -1.1, 6, dt));
       F.v = Math.max(F.v, -26);
@@ -29526,7 +28966,6 @@ class Game {
       p.y = F.floor;
       F.down = true;
       if (F.y0 - p.y < 0.5) {
-        // hardly off the ground: it finds its feet
         b.rotation.x = 0;
         b.userData.fall = null;
         return false;
@@ -29540,7 +28979,6 @@ class Game {
     p.y = F.floor + 0.2 * k;
     return true;
   }
-  // the borrowed head is carried round corners, not through them
   steady(from, c) {
     const w = this.w,
       d = _g4.subVectors(c, from),
@@ -29605,7 +29043,6 @@ class Game {
     e.tuck = 0;
     e.regrow();
   }
-  // ---- the golden things ------------------------------------------------------
   eyesTick(dt, t) {
     const P = this.P,
       h = P.head(_g1);
@@ -29633,7 +29070,6 @@ class Game {
           P.held.push(e);
         }
       } else if (e.state === 'take' || e.state === 'held') {
-        // two palms hold one eye; the rest wait in the coat
         const mine = e === P.held[P.held.length - 1],
           size = GRIP / e.s;
         e.k = Math.min(1, (e.k || 0) + dt * 1.15);
@@ -29671,7 +29107,6 @@ class Game {
           lerp(1, size, clamp(k)) * sqz,
           lerp(1, size, clamp(k)) / Math.sqrt(sqz),
         );
-        // slipped into the coat
         e.tuck = !e.stowed
           ? 0
           : this.byWater
@@ -29686,14 +29121,12 @@ class Game {
         if (e.k >= 1)
           e.g.scale.multiplyScalar(Math.max(0.001, smooth(0, 1, e.show)));
         e.g.visible = e.tuck < 1 && (mine || e.k < 1);
-        // the lashes fold in as the gold comes over it
         {
           const q = smooth(0.42, 0.02, e.gold);
           e.lash.visible = q > 0.02;
           e.lash.scale.setScalar(Math.max(0.01, q));
           e.lash.rotation.z = (1 - q) * 1.4;
         }
-        // alive, it stares at you; once gold it is only a thing you carry
         if (e.k < 1) {
           e.g.lookAt(h);
           e.g.quaternion.slerp(this.hands.facing(_g5), smooth(0.45, 1, e.k));
@@ -29708,7 +29141,6 @@ class Game {
         e.g.rotation.z += dt * 5;
         e.g.scale.setScalar(lerp(GRIP / e.s, 0.55, k));
         if (e.k >= 1) {
-          // under it goes, and up it comes, to its place on the stones
           e.state = 'fly';
           e.k = 0;
           e.from = e.to.clone();
@@ -29738,23 +29170,18 @@ class Game {
           this.shore.sockets[e.slot].p.y + Math.sin(t + e.id) * 0.05;
       }
     }
-    // only a theft still in progress is a crime
     P.inHand = P.held.filter((e) => (e.tuck || 0) < 0.6).length;
     P.crime =
       (P.held.some((e) => !e.stowed) || guard) && !this.cap && !this.ending;
     this.offer(dt);
   }
-  // ---- giving them back ---------------------------------------------------------
-  // open water at this spot, with nothing to stand on over it?
   sea(x, z) {
     const w = this.shore;
     return w.terrain.at(x, z) < -0.35 && w.solid.ground(x, z, 1.4) < -0.2;
   }
-  // only the water around the ring of stones will take an eye
   ring(x, z) {
     return Math.hypot(x, z + 10) < 25;
   }
-  // by that water the coat gives up what it holds, and a key says what to do
   offer(dt) {
     const P = this.P;
     let near = false;
@@ -29785,7 +29212,6 @@ class Game {
     const e = P.held[P.held.length - 1];
     if (e.state !== 'held' || (e.tuck || 0) >= 0.35 || (e.show || 0) < 0.6)
       return false;
-    // the nearest stretch of open water to where you are looking
     let hit = null;
     for (const da of [0, 0.35, -0.35, 0.8, -0.8, 1.4, -1.4, 2.2, -2.2, PI]) {
       const a = P.yaw + da;
@@ -29820,7 +29246,6 @@ class Game {
     this.snd.ev('end');
     this.shore.light(0, -1.5, -10, 0xffa030, 40, 0.02).big = 30;
   }
-  // ---- release ----------------------------------------------------------------
   endTick(dt, t) {
     const E = this.ending,
       P = this.P,
@@ -29920,7 +29345,6 @@ class Game {
     this.lidT = 0;
     this.respawn();
   }
-  // ---- frame --------------------------------------------------------------------
   frame(dt) {
     const P = this.P,
       t = (Glob.uT.value += dt);
@@ -29932,7 +29356,6 @@ class Game {
         p.mat.uniforms.uLive.value > 0
       )
         this.vis.add(p.dest.world);
-    // places glimpsed two doors away keep moving too
     if (this.e.beyond) for (const w of this.e.beyond) this.vis.add(w);
     this.lidT += dt;
     if (!this.cap)
@@ -30021,9 +29444,6 @@ const _g1 = v3(),
   _g3 = v3(),
   _g4 = v3();
 
-// ============================================================================
-//  BOOT - the loading screen is a canvas being painted
-// ============================================================================
 function loaderPainter(cv) {
   const x = cv.getContext('2d'),
     r = rng(1996),
@@ -30083,7 +29503,6 @@ async function buildAll(progress) {
   }
   linkAll();
 }
-// a spare body waits, unseen, in every place: nothing is built at the moment of death
 function stockBody(w) {
   if (w.spare) return;
   w.spare = makeBody(w);
@@ -30147,7 +29566,6 @@ async function warm(eng, progress) {
       }
     });
     eng.draw(w, eng.cam, eng.prt[0]);
-    // once more with everything that starts out hidden: every creature, the spare body
     const shy = [];
     for (const e of w.ents)
       for (const q of [e.g, e.root]) if (q) q.traverse((o) => shy.push(o));
@@ -30183,7 +29601,6 @@ function bindInput(game, cv) {
       ShiftRight: 'run',
       KeyC: 'c',
     };
-  // one small line at the foot of the picture, only when it is needed
   const tip = document.createElement('div');
   tip.style.cssText =
     'position:fixed;left:50%;bottom:9vh;transform:translate(-50%,8px);opacity:0;pointer-events:none;transition:opacity .55s ease,transform .55s ease;display:flex;align-items:center;gap:14px;font:italic 21px Georgia,"Times New Roman",serif;letter-spacing:.03em;color:#ffe9c4;text-shadow:0 1px 3px #1a0a20,0 0 14px #1a0a20';
@@ -30292,15 +29709,11 @@ async function boot() {
   });
 }
 
-// ============================================================================
-//  PRESENCE - weight, voices, pursuit, and a shore that keeps count
-// ============================================================================
 const Presence = {
   link() {
     for (const k in Worlds) this.shadows(Worlds[k]);
   },
 
-  // ---- contact shadows: one instanced quad per creature, laid along the ground ----
   shadows(w) {
     const n =
       w.ents.length + (w.choirs || []).reduce((s, c) => s + c.s.length, 0);
@@ -30375,7 +29788,6 @@ const Presence = {
     up();
   },
 
-  // ---- the shore spends its daylight as the eyes come home ----
   dusk: {
     zen: 0x0a0c34,
     mid: 0x6a2468,
@@ -30409,7 +29821,6 @@ const Presence = {
     u.uCloud.value.x = lerp(0.5, 0.36, this.k);
   },
 
-  // ---- voices, placed in space ----
   voice(G0, dt) {
     const S1 = G0.snd,
       P = G0.P,
@@ -30455,7 +29866,7 @@ const Presence = {
           });
         }
         continue;
-      } // stone on stone, only ever behind you
+      }
       if (e.gait - v.gait > (hot ? 1.5 : 0.95)) {
         v.gait = e.gait;
         say(() =>
@@ -30497,7 +29908,6 @@ const Presence = {
     }
   },
 
-  // ---- arms that follow you through a door, and can get no further ----
   grasp(D, n, G0) {
     const w = D.world,
       g = new THREE.Group(),
@@ -30602,7 +30012,6 @@ const _w1 = v3(),
   _w5 = new Q4(),
   _w6 = v3();
 
-// ---- spatial extensions of the sound desk -----------------------------------
 Object.assign(Sound.prototype, {
   listen(cam) {
     const l = this.c.listener,
@@ -30699,7 +30108,6 @@ Object.assign(Sound.prototype, {
   },
 });
 
-// ---- hooked into the frame ----------------------------------------------------
 {
   const base = Game.prototype.frame;
   Game.prototype.frame = function (dt) {
@@ -30725,13 +30133,9 @@ Object.assign(Sound.prototype, {
   };
 }
 
-// ============================================================================
-//  REFINEMENT - ease, elbow room, and the moment everyone notices
-// ============================================================================
-const GASP = 0.6; // seconds the whole place holds its drawing after an eye is taken
+const GASP = 0.6;
 const gasping = (w) => w.gasp !== undefined && Glob.uT.value - w.gasp < GASP;
 
-// bodies have width: shoulders are eased off any wall the path runs too close to
 const GIRTH = {
   Watcher: 0.62,
   Mourner: 0.46,
@@ -30778,15 +30182,13 @@ function clearWalls(e, lift) {
   };
 }
 
-const ARRIVE = 2.8; // seconds it takes to finish being somewhere else
+const ARRIVE = 2.8;
 
-// small drifting things thin out before they reach your eye
 const eyeAt = v3(0, -999, 0);
 const shyOf = (x, y, z, r = 0.9) =>
   smooth(r * 0.35, r, Math.hypot(x - eyeAt.x, y - eyeAt.y, z - eyeAt.z)) +
   0.0001;
 
-// nobody starts or stops at full speed; the drag springs read the acceleration
 {
   const base = Ent.prototype.step;
   Ent.prototype.step = function (target, speed, dt, G0) {
@@ -30819,7 +30221,6 @@ const shyOf = (x, y, z, r = 0.9) =>
     if (!this.vel) this.spd = damp(this.spd || 0, 0, 8, dt);
     if (!dt || this.fly || this.grab || !this.vel || !w.nav) return;
     clearWalls(this, girthOf(this) + 0.18);
-    // elbow room: walkers slide apart instead of standing inside each other
     for (const o of w.ents) {
       if (o === this || o.fly || o.gone) continue;
       const dx = this.pos.x - o.pos.x,
@@ -30857,7 +30258,6 @@ const shyOf = (x, y, z, r = 0.9) =>
   };
 }
 
-// detail levels switch with a margin, so nothing flickers at a boundary
 const lodPick = (l, D, near, F, main) => {
   const lim =
     l.fine && D > F * 2.1
@@ -30881,9 +30281,6 @@ const lodPick = (l, D, near, F, main) => {
       n0 = P.held.length,
       c = this.e.cam;
     eyeAt.copy(c.position);
-    // arriving: a soft tug at the threshold, then the light sinks a little, swells
-    // past itself and settles, while the body floats before it trusts the new floor.
-    // Every curve leaves and returns at rest, so it pulls without ever snapping
     this.arrive = Math.min(
       1,
       (this.arrive === undefined ? 1 : this.arrive) + dt / ARRIVE,
@@ -30900,7 +30297,6 @@ const lodPick = (l, D, near, F, main) => {
       P.world.gasp = Glob.uT.value;
       this.snd.hush();
     }
-    // lens: opens when running or falling, breathes through a doorway, closes when crouched
     if (P.went !== this.went0) {
       this.went0 = P.went;
       if (P.went && !P.went.free) this.arrive = 0;
@@ -30919,7 +30315,6 @@ const lodPick = (l, D, near, F, main) => {
             smooth(4.4, 6.6, hv) * 5 +
             smooth(6, 20, -P.vel.y) * 9 -
             (P.crouch ? 3 : 0);
-    // eased twice: neither the width of the lens nor its speed ever jumps
     this.fovS = damp(this.fovS || 72, want, 4.5, dt);
     this.fov = damp(this.fov || 72, this.fovS, 6, dt);
     const f = this.fov + this.kick;
@@ -30942,10 +30337,6 @@ Sound.prototype.hush = function () {
   }
 };
 
-// ============================================================================
-//  INSIDE - what you would see from within.  Things have the same paint, turned
-//  inside out.  Creatures, and you, have nothing in them but the dark.
-// ============================================================================
 const Inside = {
   WORLD: 1,
   VOID: 2,
@@ -30963,14 +30354,12 @@ const Inside = {
     K.PETAL,
     K.LEAF,
   ]),
-  // a twin of a material that paints only the inner faces, a hair behind the outer ones
   of(m, mode) {
     const memo = m.userData.inside || (m.userData.inside = {});
     return (
       memo[mode] ||
       (memo[mode] = new THREE.ShaderMaterial({
         vertexShader: m.vertexShader,
-        // the void needs none of the lighting, so it does not pay for it either
         fragmentShader:
           mode === this.VOID
             ? `varying vec3 vW, vN, vP, vC, vO; varying float vZ; uniform float uT;\n${GL_NOISE}\n${GL_VOID}\nvoid main(){ gl_FragColor=vec4(theVoid(normalize(vW-cameraPosition)),vZ); }`
@@ -31008,7 +30397,6 @@ const Inside = {
       b.instanceColor = o.instanceColor;
       b.count = o.count;
     } else b = new THREE.Mesh(o.geometry, mat);
-    // hands change their sculpt from drawing to drawing; the lining follows
     Object.defineProperty(b, 'geometry', { get: () => o.geometry, set() {} });
     b.matrixAutoUpdate = false;
     b.frustumCulled = o.frustumCulled;
@@ -31019,7 +30407,6 @@ const Inside = {
     b.matrixWorld.copy(o.matrixWorld);
     return b;
   },
-  // every mesh under a root; returns the linings
   root(root, mode) {
     const L = [];
     root.traverse((o) => {
@@ -31051,8 +30438,6 @@ const Inside = {
       for (const o of L) w.lining.push({ o, b: this.line(o, this.WORLD) });
     }
   },
-  // everything near enough to stumble into has its inner faces drawn; from outside
-  // they lie behind the outer ones, so there is nothing to see until you are in it
   show(w, eye, on) {
     for (const q of w.lining || []) {
       let v = false;
@@ -31080,11 +30465,7 @@ const _ins = new THREE.Sphere();
   };
 }
 
-// ============================================================================
-//  WHAT THE GARDENERS PLANT - only their dead flower.  Weeks of growth in a few
-//  seconds: nothing springs, nothing overshoots.  It simply does not stop.
-// ============================================================================
-const BLOOM = { start: 1.5, time: 4.7 }; // seconds after the head is lifted
+const BLOOM = { start: 1.5, time: 4.7 };
 class NeckFlower {
   constructor(w, parent) {
     const g = (this.g = new THREE.Group());
@@ -31093,7 +30474,6 @@ class NeckFlower {
     parent.add(g);
     const green = w.own('skin', { B: 0x6a3a3a, Q: [2.2, 0.35, 0, 0] });
     this.H = 0.46;
-    // stem: one unit tall, so that it can be drawn upward; ribbed, not quite straight
     this.stem = w.obj(
       once('nf_stem', () =>
         G.tube(
@@ -31115,7 +30495,6 @@ class NeckFlower {
       0x55703a,
       g,
     );
-    // fine roots that find the edge of the collar first
     this.root = w.obj(
       once('nf_root', () =>
         merge(
@@ -31198,7 +30577,6 @@ class NeckFlower {
       undefined,
       this.top,
     );
-    // sepals and three rings of petals, every one its own
     this.P = [];
     for (let i = 0; i < 5; i++)
       this.P.push({
@@ -31254,7 +30632,6 @@ class NeckFlower {
     this.top.add(this.im);
     this.grow(0, 0);
   }
-  // u: 0 seed .. 1 full.  Everything only ever increases
   grow(u, k) {
     const g = this.g;
     if (u <= 0) {
@@ -31264,7 +30641,6 @@ class NeckFlower {
     g.visible = true;
     const S0 = (a, b) => smooth(a, b, u),
       alive = 1 - S0(0.9, 1),
-      // plants circle as they climb; at this speed it shows
       cx = Math.sin(k * 1.9) * 0.1 * (0.35 + alive),
       cz = Math.cos(k * 1.5) * 0.08 * (0.35 + alive),
       up = 0.75 * S0(0, 0.56) + 0.25 * S0(0.35, 1),
@@ -31303,7 +30679,6 @@ class NeckFlower {
           xf(0, 0, 0, 0, 0, 0, W, L, L * lerp(0.7, 1, open)),
         ),
       );
-      // colour arrives late, from the green
       this.im.setColorAt(
         i,
         sep ? p.c : _nfc.set(0x66763c).lerp(p.c, S0(0.5 + p.d, 0.86)),
