@@ -94,7 +94,7 @@
   <h1>Light moves at 4&nbsp;m/s</h1>
   <p>That is jogging pace. You see everything late: something 40 metres away appears as it was ten seconds ago. Nothing can outrun light, so neither can you, and the world bends and changes colour as you try.</p>
   <table>
-    <tr><td>WASD + mouse</td><td>Walk and look. A normal walk is already 35% of light speed.</td></tr>
+    <tr><td>WASD + mouse</td><td>Walk and look. Walking is already 60% of light speed.</td></tr>
     <tr><td>Shift</td><td>Sprint at up to 90% of light speed. Scroll to change the limit.</td></tr>
     <tr><td>Z, X</td><td>Change the speed of light, from 4 m/s up to its real speed.</td></tr>
     <tr><td>Click</td><td>Fire a flash, then watch the light crawl outward and come back.</td></tr>
@@ -133,9 +133,9 @@ const HN = 2048, HRATE = 40;     // player history: samples, samples per world s
 const MIRROR_X = -25.95;
 const TRACK_R = 15, TRAIN_V = 3.4;
 // Pace in metres per second of the player's own watch (gamma * v). It stays the same at every light speed.
-// With light at 4 m/s these are 35% and 90% of light speed.
+// With light at 4 m/s, walking is about 60% of light speed and sprinting 90%.
 const properPace = beta => 4*beta/Math.sqrt(1 - beta*beta);
-const WALK = properPace(.35), SPRINT = properPace(.9), SPRINT_MIN = 1, SPRINT_MAX = 27;
+const WALK = 2*properPace(.35), SPRINT = properPace(.9), SPRINT_MIN = 1, SPRINT_MAX = 27;
 
 const lampPos = [[13,4,-13],[-13,4,-13],[-12.5,4,13.5],[12.5,4,13.5],[-10,4,-38],[0,4.4,38]]
   .map(a => new THREE.Vector3(...a));
