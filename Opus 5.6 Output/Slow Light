@@ -88,7 +88,7 @@
 <div class="hud" id="cross"></div>
 <div class="hud" id="look"></div>
 <div class="hud" id="cap"><h2></h2><p></p></div>
-<div class="hud" id="keys"><b>WASD</b> move &nbsp; <b>Shift</b> sprint &nbsp; <b>Click</b> flash &nbsp; <b>F</b> torch &nbsp; <b>E</b> street lamps &nbsp; <b>B</b> beacon &nbsp; <b>N</b> sun &nbsp; <b>R</b> restart position &nbsp; <b>H</b> hide text</div>
+<div class="hud" id="keys"><b>WASD</b> move &nbsp; <b>Shift</b> sprint &nbsp; <b>Click</b> flash &nbsp; <b>F</b> torch &nbsp; <b>E</b> street lamps &nbsp; <b>B</b> beacon &nbsp; <b>N</b> sun &nbsp; <b>R</b> restart position &nbsp; <b>H</b> hide text &nbsp; <b>Esc</b> free cursor, click to look again</div>
 
 <div id="menu"><section>
   <h1>Light moves at 4&nbsp;m/s</h1>
@@ -676,12 +676,12 @@ void main(){
 }`;
 
 /* ---------- Renderer and scene ---------- */
-let renderer, shaderFailed = false;
+let renderer;
 try { renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' }); }
 catch (e) { goBtn.textContent = 'Unavailable'; note.textContent = 'This browser could not start WebGL, which the simulation needs.'; throw e; }
 renderer.debug.onShaderError = (gl, prog, vs, fs) => {
   const log = [gl.getProgramInfoLog(prog), gl.getShaderInfoLog(vs), gl.getShaderInfoLog(fs)].filter(Boolean).join('\n');
-  console.error(log); shaderFailed = true; note.textContent = 'A shader failed to compile on this graphics card:\n' + log.slice(0, 600);
+  console.error(log); note.textContent = 'A shader failed to compile on this graphics card:\n' + log.slice(0, 600);
 };
 document.body.prepend(renderer.domElement);
 const canvas = renderer.domElement;
@@ -842,37 +842,37 @@ function fireFlash() {
 }
 
 /* ---------- Input ---------- */
-let running = false, everLocked = false, dragLook = false, dragging = false, dragDist = 0;
-function setRunning(on) {
-  running = on; keys.clear(); menu.classList.toggle('hide', on); document.body.classList.toggle('playing', on);
-  if (on) { if (!shaderFailed) note.textContent = ''; last = performance.now(); }
-  else goBtn.textContent = 'Continue';
+let running = false, dragLook = false, dragging = false, dragDist = 0;
+const mouseCaptured = () => document.pointerLockElement === canvas;
+// Leaves the title card for good. Esc only frees the cursor; the simulation carries on.
+function start() {
+  if (running) return;
+  running = true; menu.classList.add('hide'); document.body.classList.add('playing');
+  last = performance.now();
 }
-goBtn.addEventListener('click', () => {
-  if (dragLook) return setRunning(true);
-  if (!canvas.requestPointerLock) { dragLook = true; return setRunning(true); }
+function captureMouse() {
+  if (!canvas.requestPointerLock) return lockFailed();
   try { const p = canvas.requestPointerLock(); if (p && p.catch) p.catch(lockFailed); } catch (e) { lockFailed(); }
-});
-function lockFailed() {
-  if (running || dragLook) return;
-  if (everLocked) { note.textContent = 'The browser needs a moment before it can capture the mouse again. Click Continue once more.'; return; }
-  dragLook = true; setRunning(true);       // no mouse capture available here: drag to look instead
 }
+function lockFailed() {
+  // Once running, a refusal is just the browser's short wait after Esc: the next click will work
+  if (running) return;
+  dragLook = true; start();                // no mouse capture available here: drag to look instead
+}
+goBtn.addEventListener('click', captureMouse);
 document.addEventListener('pointerlockerror', lockFailed);
-document.addEventListener('pointerlockchange', () => {
-  const locked = document.pointerLockElement === canvas;
-  if (locked) everLocked = true;
-  setRunning(locked);
-});
+document.addEventListener('pointerlockchange', () => { if (mouseCaptured()) start(); });
 const turn = (dx, dy) => { yaw -= dx*.0022; pitch = Math.max(-1.5, Math.min(1.5, pitch - dy*.0022)); };
 document.addEventListener('mousemove', e => {
   if (!running) return;
-  if (!dragLook) turn(e.movementX, e.movementY);
+  if (mouseCaptured()) turn(e.movementX, e.movementY);
   else if (dragging) { turn(e.movementX*1.6, e.movementY*1.6); dragDist += Math.abs(e.movementX) + Math.abs(e.movementY); }
 });
 canvas.addEventListener('mousedown', e => {
   if (!running || e.button !== 0) return;
-  if (dragLook) { dragging = true; dragDist = 0; } else fireFlash();
+  if (dragLook) { dragging = true; dragDist = 0; }
+  else if (mouseCaptured()) fireFlash();
+  else captureMouse();                     // cursor was free: this click goes back to looking around
 });
 addEventListener('mouseup', () => { if (dragging && dragDist < 5 && running) fireFlash(); dragging = false; });
 addEventListener('wheel', e => {
@@ -894,7 +894,6 @@ addEventListener('keydown', e => {
     case 'Digit1': case 'Digit2': case 'Digit3': case 'Digit4': changeDelay(() => { fx[e.code[5]] = !fx[e.code[5]]; }); showFx(); break;
     case 'KeyZ': setLight(lightIdx - 1); break;
     case 'KeyX': setLight(lightIdx + 1); break;
-    case 'Escape': if (dragLook) setRunning(false); break;
   }
 });
 addEventListener('keyup', e => keys.delete(e.code));
@@ -905,7 +904,7 @@ function showFx() {
 }
 showFx();
 
-// Speed-of-light slider. The mouse is captured while walking, so Z and X move it too.
+// Speed-of-light slider. Z and X move it at any time; the mouse can drag it once Esc has freed the cursor.
 const lightIn = $('#lightIn'), lightOut = $('#lightOut');
 let lightIdx = 0;
 lightIn.max = LIGHT_STOPS.length - 1;
