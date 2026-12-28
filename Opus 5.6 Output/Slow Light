@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Slow Light: a world where c = 4 m/s</title>
+<title>Slow Light</title>
 <style>
   :root { --ink:#eef3f6; --dim:#9fb0bb; --amber:#ffb765; --cyan:#7fe6dc; --panel:rgba(8,13,19,.72); }
   * { box-sizing:border-box; }
